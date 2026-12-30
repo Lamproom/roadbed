@@ -1,0 +1,13 @@
+[package]
+name = "roadbed-pbp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "PBP virtual span topology, EDID physical-mm overrides, and atomic output transactions"
+
+[dependencies]
+serde.workspace = true
+
+[lints]
+workspace = true

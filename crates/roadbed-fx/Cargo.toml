@@ -1,0 +1,13 @@
+[package]
+name = "roadbed-fx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Hyprland-parity hierarchical animation tree, focus choreography, and GLSL shaders"
+
+[dependencies]
+serde.workspace = true
+
+[lints]
+workspace = true

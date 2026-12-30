@@ -142,7 +142,9 @@ impl ResizeEdge {
 }
 
 pub fn version() -> String {
-    if let Some(v) = option_env!("NIRI_BUILD_VERSION_STRING") {
+    if let Some(v) = option_env!("ROADBED_BUILD_VERSION_STRING")
+        .or_else(|| option_env!("NIRI_BUILD_VERSION_STRING"))
+    {
         return String::from(v);
     }
 
@@ -150,14 +152,11 @@ pub fn version() -> String {
     const MINOR: &str = env!("CARGO_PKG_VERSION_MINOR");
     const PATCH: &str = env!("CARGO_PKG_VERSION_PATCH");
 
-    let commit =
-        option_env!("NIRI_BUILD_COMMIT").unwrap_or(git_version!(fallback = "unknown commit"));
+    let commit = option_env!("ROADBED_BUILD_COMMIT")
+        .or_else(|| option_env!("NIRI_BUILD_COMMIT"))
+        .unwrap_or(git_version!(fallback = "unknown commit"));
 
-    if PATCH == "0" {
-        format!("{MAJOR}.{MINOR:0>2} ({commit})")
-    } else {
-        format!("{MAJOR}.{MINOR:0>2}.{PATCH} ({commit})")
-    }
+    format!("{MAJOR}.{MINOR}.{PATCH} ({commit}, niri 26.12)")
 }
 
 pub fn get_monotonic_time() -> Duration {

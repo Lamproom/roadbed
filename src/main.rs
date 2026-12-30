@@ -27,12 +27,12 @@ use niri::utils::spawning::{
 };
 use niri::utils::{cause_panic, version, watcher, xwayland, IS_SYSTEMD_SERVICE};
 use niri_config::{Config, ConfigPath};
-use niri_ipc::socket::SOCKET_PATH_ENV;
+use niri_ipc::socket::{ROADBED_SOCKET_PATH_ENV, SOCKET_PATH_ENV};
 use sd_notify::NotifyState;
 use smithay::reexports::wayland_server::Display;
 use tracing_subscriber::EnvFilter;
 
-const DEFAULT_LOG_FILTER: &str = "niri=debug,smithay::backend::renderer::gles=error";
+const DEFAULT_LOG_FILTER: &str = "roadbed=debug,niri=debug,smithay::backend::renderer::gles=error";
 
 #[cfg(feature = "profile-with-tracy-allocations")]
 #[global_allocator]
@@ -48,7 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // up the process is done.
     if std::env::args_os()
         .next()
-        .is_some_and(|a| a == "niri-spawnserver")
+        .is_some_and(|a| a == "roadbed-spawnserver" || a == "niri-spawnserver")
     {
         return run_spawnserver().map_err(Into::into);
     }
@@ -102,8 +102,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        // Set the current desktop for xdg-desktop-portal.
-        env::set_var("XDG_CURRENT_DESKTOP", "niri");
+        // Set the current desktop for xdg-desktop-portal (roadbed-portals.conf then niri-portals.conf).
+        env::set_var("XDG_CURRENT_DESKTOP", "roadbed:niri");
         // Ensure the session type is set to Wayland for xdg-autostart and Qt apps.
         env::set_var("XDG_SESSION_TYPE", "wayland");
     }
@@ -133,7 +133,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         clap_complete::generate(
                             Nushell,
                             &mut Cli::command(),
-                            "niri",
+                            "roadbed",
                             &mut io::stdout(),
                         );
                     }
@@ -142,7 +142,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         clap_complete::generate(
                             generator,
                             &mut Cli::command(),
-                            "niri",
+                            "roadbed",
                             &mut io::stdout(),
                         );
                     }
@@ -172,6 +172,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Load the config.
     let config_path = config_path(cli.config);
+    env::remove_var("ROADBED_CONFIG");
     env::remove_var("NIRI_CONFIG");
     let (config_created_at, config_load_result) = config_path.load_or_create();
     let config_errored = config_load_result.config.is_err();
@@ -218,9 +219,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         socket_name.to_string_lossy()
     );
 
-    // Set NIRI_SOCKET for children.
+    // Set ROADBED_SOCKET and NIRI_SOCKET (compat) for children.
     if let Some(ipc) = &state.niri.ipc_server {
         let socket_path = ipc.socket_path.as_deref().unwrap();
+        env::set_var(ROADBED_SOCKET_PATH_ENV, socket_path);
         env::set_var(SOCKET_PATH_ENV, socket_path);
         info!("IPC listening on: {}", socket_path.to_string_lossy());
     }
@@ -308,6 +310,7 @@ fn import_environment() {
         "DISPLAY",
         "XDG_CURRENT_DESKTOP",
         "XDG_SESSION_TYPE",
+        ROADBED_SOCKET_PATH_ENV,
         SOCKET_PATH_ENV,
     ]
     .join(" ");
@@ -354,13 +357,30 @@ fn import_environment() {
 }
 
 fn env_config_path() -> Option<PathBuf> {
-    env::var_os("NIRI_CONFIG")
+    env::var_os("ROADBED_CONFIG")
+        .or_else(|| env::var_os("NIRI_CONFIG"))
         .filter(|x| !x.is_empty())
         .map(PathBuf::from)
 }
 
 fn default_config_path() -> Option<PathBuf> {
-    let Some(dirs) = ProjectDirs::from("", "", "niri") else {
+    if let Some(dirs) = ProjectDirs::from("", "", "roadbed") {
+        let mut path = dirs.config_dir().to_owned();
+        path.push("config.kdl");
+        if path.exists() {
+            return Some(path);
+        }
+    }
+
+    if let Some(dirs) = ProjectDirs::from("", "", "niri") {
+        let mut niri_path = dirs.config_dir().to_owned();
+        niri_path.push("config.kdl");
+        if niri_path.exists() {
+            return Some(niri_path);
+        }
+    }
+
+    let Some(dirs) = ProjectDirs::from("", "", "roadbed") else {
         warn!("error retrieving home directory");
         return None;
     };
@@ -371,7 +391,12 @@ fn default_config_path() -> Option<PathBuf> {
 }
 
 fn system_config_path() -> PathBuf {
-    PathBuf::from("/etc/niri/config.kdl")
+    let roadbed = PathBuf::from("/etc/roadbed/config.kdl");
+    if roadbed.exists() {
+        roadbed
+    } else {
+        PathBuf::from("/etc/niri/config.kdl")
+    }
 }
 
 fn config_path(cli_path: Option<PathBuf>) -> ConfigPath {

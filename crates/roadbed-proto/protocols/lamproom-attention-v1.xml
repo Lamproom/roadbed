@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="lamproom_attention_v1">
+  <copyright>
+    Copyright (C) 2026 Nathaniel Inman
+    SPDX-License-Identifier: GPL-3.0-or-later
+  </copyright>
+
+  <description summary="compositor-enforced Trusted Attention plane">
+    Privileged protocol advertised only on roadbed-shell.sock for Signal Box
+    (credential-broker) and Polkit authentication prompts. Surfaces render above
+    Layer::Overlay with dimmed backdrop and a compositor-minted session nonce,
+    block synthetic virtual keyboard/pointer input, and are excluded from all
+    screencast and capture pipelines.
+  </description>
+
+  <interface name="zlr_attention_manager_v1" version="1">
+    <request name="destroy" type="destructor"/>
+
+    <request name="create_attention_surface">
+      <arg name="id" type="new_id" interface="zlr_attention_surface_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="reason" type="string"/>
+    </request>
+
+    <event name="state">
+      <arg name="active" type="uint" summary="0=idle, 1=exclusive trust grab active"/>
+      <arg name="client_bin" type="string" allow-null="true"/>
+    </event>
+  </interface>
+
+  <interface name="zlr_attention_surface_v1" version="1">
+    <enum name="error">
+      <entry name="unauthorized_client" value="0"/>
+      <entry name="already_active" value="1"/>
+    </enum>
+
+    <request name="destroy" type="destructor"/>
+
+    <request name="begin_grab">
+      <description summary="enter exclusive hardware-only input grab and raise above Layer::Overlay"/>
+    </request>
+
+    <request name="end_grab">
+      <description summary="release exclusive input grab and dismiss Trusted Attention plane"/>
+    </request>
+
+    <event name="granted">
+      <description summary="compositor minted a nonce and activated exclusive grab"/>
+      <arg name="nonce" type="string" summary="6-character lowercase hex nonce rendered in compositor chrome"/>
+    </event>
+
+    <event name="denied">
+      <arg name="code" type="uint" enum="error"/>
+      <arg name="message" type="string"/>
+    </event>
+
+    <event name="synthetic_input_blocked">
+      <description summary="virtual keyboard or pointer injection attempt was dropped during grab"/>
+      <arg name="source" type="string"/>
+    </event>
+  </interface>
+</protocol>

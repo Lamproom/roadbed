@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="lamproom_drawer_v1">
+  <copyright>
+    Copyright (C) 2026 Nathaniel Inman
+    SPDX-License-Identifier: GPL-3.0-or-later
+  </copyright>
+
+  <description summary="compositor-anchored Lamproom drawer surfaces">
+    Privileged protocol advertised only on the 0600 roadbed-shell.sock listener.
+    Provides exact icon-anchor placement, single-drawer mutex displacement,
+    non-swallowing click-outside dismissal, backdrop dim/blur hints, and
+    spring timing metadata for Lamproom bar drawers.
+  </description>
+
+  <interface name="zlr_drawer_manager_v1" version="1">
+    <request name="destroy" type="destructor"/>
+
+    <request name="get_drawer_surface">
+      <description summary="promote a wl_surface to an anchored drawer"/>
+      <arg name="id" type="new_id" interface="zlr_drawer_surface_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="drawer_id" type="string" summary="stable suite drawer name (e.g. roundhouse)"/>
+    </request>
+
+    <event name="active_drawer">
+      <description summary="reports which drawer currently holds the single-drawer mutex"/>
+      <arg name="drawer_id" type="string" allow-null="true"/>
+    </event>
+  </interface>
+
+  <interface name="zlr_drawer_surface_v1" version="1">
+    <enum name="edge">
+      <entry name="top" value="0"/>
+      <entry name="bottom" value="1"/>
+      <entry name="left" value="2"/>
+      <entry name="right" value="3"/>
+    </enum>
+
+    <request name="destroy" type="destructor"/>
+
+    <request name="set_anchor">
+      <description summary="anchor drawer rectangle relative to an output bar icon"/>
+      <arg name="output_name" type="string" allow-null="true"/>
+      <arg name="edge" type="uint" enum="edge"/>
+      <arg name="icon_x" type="int"/>
+      <arg name="icon_y" type="int"/>
+      <arg name="icon_width" type="int"/>
+      <arg name="icon_height" type="int"/>
+      <arg name="inset" type="int"/>
+    </request>
+
+    <request name="set_backdrop">
+      <description summary="request compositor backdrop dimming and blur behind drawer"/>
+      <arg name="dim_alpha_milli" type="uint" summary="0..1000"/>
+      <arg name="blur" type="uint" summary="0=off, 1=on"/>
+    </request>
+
+    <request name="set_spring">
+      <description summary="hint spring animation parameters for open and close"/>
+      <arg name="duration_ms" type="uint"/>
+      <arg name="damping_milli" type="uint" summary="0..2000"/>
+      <arg name="stiffness" type="uint"/>
+    </request>
+
+    <request name="open">
+      <description summary="acquire the single-drawer mutex and show this drawer"/>
+    </request>
+
+    <request name="close">
+      <description summary="release the mutex and dismiss this drawer"/>
+    </request>
+
+    <event name="configure">
+      <description summary="computed screen-local geometry clamped to output bounds"/>
+      <arg name="serial" type="uint"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="origin_x" type="int"/>
+      <arg name="origin_y" type="int"/>
+    </event>
+
+    <event name="displaced">
+      <description summary="another drawer acquired the mutex; close cleanly"/>
+      <arg name="by_drawer_id" type="string"/>
+    </event>
+
+    <event name="click_outside">
+      <description summary="a pointer press occurred outside the drawer; original click still reached target"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="button" type="uint"/>
+    </event>
+  </interface>
+</protocol>

@@ -1,0 +1,86 @@
+// Example Roadbed configuration with Nord palette and Lamproom defaults.
+// Existing ~/.config/niri/config.kdl files validate unchanged; place overrides
+// in ~/.config/roadbed/config.kdl or include them from here.
+
+prefer-no-csd
+
+hotkey-overlay {
+    skip-at-startup
+}
+
+xwayland-satellite {}
+
+layout {
+    gaps 8
+    background-color "#2e3440"
+
+    focus-ring {
+        off
+    }
+
+    border {
+        width 3
+        active-color "#81a1c1"
+        inactive-color "#4c566a"
+        urgent-color "#bf616a"
+    }
+
+    shadow {
+        on
+        softness 4
+        spread 0
+        offset x=0 y=0
+        color "#1a1a1aee"
+    }
+}
+
+roadbed {
+    siding {
+        enabled
+        workspace-name "10"
+        default-hz 60
+        focus-steal-immunity
+        token-ttl-secs 60
+    }
+
+    trust {
+        enabled
+        block-virtual-input
+        exclude-from-capture
+        allow-bins "broker-dialog" "credential-broker" "depot-polkit" "lamproom-polkit"
+        dim-color "#2e3440cc"
+    }
+
+    privacy {
+        enabled
+        default-mode "solid"
+        redact-app-ids "io.github.nathanielinman.BrokerDialog" "org.lamproom.SignalBox" "org.lamproom.Polkit" "org.keepassxc.KeePassXC" "Bitwarden"
+    }
+
+    oled {
+        enabled
+        micro-shift-px 2
+        shift-interval-secs 180
+        keep-dp-link-on-blank
+    }
+
+    pbp {
+        mode "dual"
+        outputs "DP-3" "DP-2"
+        physical-mm-override "595x340"
+    }
+
+    tracks {
+        enabled
+        default-profile "desk"
+    }
+
+    fx {
+        enabled
+        rounding-power 2.0
+        ignore-alpha 0.3
+        shadow-ignore-window
+        border-angle-deg-per-sec 0.0
+        no-anim-namespaces "lineside-picker"
+    }
+}

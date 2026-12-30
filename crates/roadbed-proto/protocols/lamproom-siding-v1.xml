@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="lamproom_siding_v1">
+  <copyright>
+    Copyright (C) 2026 Nathaniel Inman
+    SPDX-License-Identifier: GPL-3.0-or-later
+  </copyright>
+
+  <description summary="offscreen agent Siding workspaces with synthetic frame clock">
+    Privileged protocol advertised only on roadbed-shell.sock. Issues single-use
+    spawn tokens that route automated game, Godot, and browser windows onto an
+    offscreen Siding workspace with synthetic frame callbacks, focus-steal
+    immunity, audio mute metadata, and real-PID reporting.
+  </description>
+
+  <interface name="zlr_siding_manager_v1" version="1">
+    <enum name="mute_policy">
+      <entry name="unmuted" value="0"/>
+      <entry name="muted" value="1"/>
+    </enum>
+
+    <request name="destroy" type="destructor"/>
+
+    <request name="issue_token">
+      <description summary="mint a single-use spawn token exported via ROADBED_SIDING_TOKEN"/>
+      <arg name="id" type="new_id" interface="zlr_siding_token_v1"/>
+      <arg name="label" type="string"/>
+      <arg name="target_hz" type="uint" summary="30, 60, or 120"/>
+      <arg name="mute" type="uint" enum="mute_policy"/>
+      <arg name="ttl_secs" type="uint"/>
+    </request>
+
+    <request name="list_windows">
+      <description summary="request siding_window events for every mapped window on Siding"/>
+    </request>
+
+    <event name="siding_window">
+      <arg name="window_id" type="uint"/>
+      <arg name="label" type="string"/>
+      <arg name="app_id" type="string"/>
+      <arg name="title" type="string"/>
+      <arg name="real_pid" type="int" summary="real process id (resolved past xwayland-satellite when known)"/>
+      <arg name="target_hz" type="uint"/>
+      <arg name="muted" type="uint"/>
+    </event>
+
+    <event name="focus_steal_blocked">
+      <description summary="a Siding window attempted to steal focus and was denied"/>
+      <arg name="window_id" type="uint"/>
+      <arg name="app_id" type="string"/>
+    </event>
+  </interface>
+
+  <interface name="zlr_siding_token_v1" version="1">
+    <request name="destroy" type="destructor"/>
+
+    <event name="token">
+      <description summary="opaque single-use token value to pass in ROADBED_SIDING_TOKEN"/>
+      <arg name="value" type="string"/>
+      <arg name="expires_unix_secs" type="uint"/>
+    </event>
+
+    <event name="redeemed">
+      <arg name="window_id" type="uint"/>
+      <arg name="real_pid" type="int"/>
+    </event>
+
+    <event name="expired"/>
+  </interface>
+
+  <interface name="zlr_siding_window_v1" version="1">
+    <request name="destroy" type="destructor"/>
+
+    <request name="set_target_hz">
+      <arg name="hz" type="uint"/>
+    </request>
+
+    <request name="set_mute">
+      <arg name="muted" type="uint"/>
+    </request>
+
+    <request name="promote">
+      <description summary="explicitly bring this window onto the active workspace"/>
+    </request>
+
+    <event name="frame_tick">
+      <arg name="sequence" type="uint"/>
+      <arg name="target_hz" type="uint"/>
+    </event>
+  </interface>
+</protocol>

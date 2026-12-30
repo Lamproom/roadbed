@@ -1,0 +1,16 @@
+[Unit]
+Description=A Lamproom-native Wayland compositor forked from Niri
+BindsTo=graphical-session.target
+Before=graphical-session.target
+Wants=graphical-session-pre.target
+After=graphical-session-pre.target
+
+Wants=xdg-desktop-autostart.target
+Before=xdg-desktop-autostart.target
+
+Wants=oo7-daemon.service
+
+[Service]
+Slice=session.slice
+Type=notify
+ExecStart=roadbed --session

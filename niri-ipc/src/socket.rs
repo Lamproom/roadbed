@@ -10,6 +10,10 @@ use crate::{Event, Reply, Request};
 
 /// Name of the environment variable containing the niri IPC socket path.
 pub const SOCKET_PATH_ENV: &str = "NIRI_SOCKET";
+/// Name of the environment variable containing the path to the Roadbed IPC socket.
+pub const ROADBED_SOCKET_PATH_ENV: &str = "ROADBED_SOCKET";
+/// Name of the environment variable containing the path to the privileged Roadbed shell socket.
+pub const ROADBED_SHELL_SOCKET_ENV: &str = "ROADBED_SHELL_SOCKET";
 
 /// Helper for blocking communication over the niri socket.
 ///

@@ -1,0 +1,13 @@
+name = "roadbed"
+title = "Roadbed"
+bins = ["roadbed"]
+build_args = ["--bin", "roadbed"]
+test_args = ["--exclude", "niri-visual-tests"]
+linux_include = [
+    "resources/roadbed-session",
+    "resources/roadbed.desktop",
+    "resources/roadbed-portals.conf",
+    "resources/roadbed.service",
+    "resources/roadbed-shutdown.target",
+    "resources/roadbed.kdl",
+]

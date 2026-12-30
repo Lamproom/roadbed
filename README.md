@@ -1,142 +1,61 @@
-<h1 align="center"><img alt="niri" src="https://github.com/user-attachments/assets/07d05cd0-d5dc-4a28-9a35-51bae8f119a0"></h1>
-<p align="center">A scrollable-tiling Wayland compositor.</p>
 <p align="center">
-    <a href="https://matrix.to/#/#niri:matrix.org"><img alt="Matrix" src="https://img.shields.io/badge/matrix-%23niri-blue?logo=matrix"></a>
-    <a href="https://github.com/niri-wm/niri/blob/main/LICENSE"><img alt="GitHub License" src="https://img.shields.io/github/license/niri-wm/niri"></a>
-    <a href="https://github.com/niri-wm/niri/releases"><img alt="GitHub Release" src="https://img.shields.io/github/v/release/niri-wm/niri?logo=github"></a>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Lamproom/brand/main/headers/roadbed-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/Lamproom/brand/main/headers/roadbed-light.png">
+    <img alt="Roadbed" src="https://raw.githubusercontent.com/Lamproom/brand/main/headers/roadbed-dark.png" width="100%">
+  </picture>
 </p>
 
 <p align="center">
-    <a href="https://niri-wm.github.io/niri/Getting-Started.html">Getting Started</a> | <a href="https://niri-wm.github.io/niri/Configuration%3A-Introduction.html">Configuration</a> | <a href="https://github.com/niri-wm/niri/discussions/325">Setup&nbsp;Showcase</a>
+  <img src="https://img.shields.io/badge/Arch-x86__64-88c0d0" alt="Arch Linux: x86_64">
+  <img src="https://img.shields.io/badge/base-Niri_26.12-81a1c1" alt="Based on Niri 26.12">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-b48ead" alt="GPL-3.0-or-later license"></a>
 </p>
 
-<img width="1280" height="720" alt="niri with a few windows open" src="https://github.com/user-attachments/assets/dea5909e-1859-4aaa-9d88-d37f9663e00b" />
+Roadbed (`LR-23`) is a Wayland compositor forked from [Niri](https://github.com/niri-wm/niri) `v26.12` for the [Lamproom](https://github.com/Lamproom) desk. It keeps Niri's scrollable-tiling core, explicit sync, and config format, and puts the Lamproom-specific primitives in seven workspace crates behind narrow hooks.
 
-## About
+## Crates
 
-Windows are arranged in columns on an infinite strip going to the right.
-Opening a new window never causes existing windows to resize.
+- `crates/roadbed-proto`: seven `zlr_*_v1` Wayland XML protocols (`wayland-scanner` server + client bindings) plus the `0600` `$XDG_RUNTIME_DIR/roadbed-shell.sock` security gate (`SO_PEERCRED` + `wp_security_context_v1` rejection).
+- `crates/roadbed-siding`: offscreen Siding workspaces with synthetic 30/60/120 Hz frame-callback pacing, focus-steal immunity, single-use spawn tokens, XWayland real-PID correlation, and single-drawer mutex + non-swallowing click-outside dismissal.
+- `crates/roadbed-trust`: Trusted Attention overlay plane above `Layer::Overlay` with session nonces, hardware-only input grabs (blocking virtual keyboard and virtual pointer), and capture-plane redaction + exact tiled window screen rects.
+- `crates/roadbed-oled`: per-output dwell tracking, bounded integer micro-shift, atomic KMS solid-black blanking that keeps DisplayPort links alive, and active idle-inhibitor reporting.
+- `crates/roadbed-pbp`: Picture-by-Picture virtual span modes (`dual`, `span-32x9`, `focus-center-rails`), EDID and physical-mm overrides, and atomic multi-output transactions with rollback.
+- `crates/roadbed-tracks`: project and Waybill-bound Track registry plus `desk`, `game`, and `safe` session profiles.
+- `crates/roadbed-fx`: 25-node hierarchical animation tree, Bezier and spring curves, per-namespace `no_anim` rules, `LayerExitSnapshot` exit transitions, focus choreography, and four GLSL fragment shaders (superellipse squircle clip, rotating border angle, shadow `ignore_window`, blur `ignore_alpha`).
 
-Every monitor has its own separate window strip.
-Windows can never "overflow" onto an adjacent monitor.
+## Compatibility and fallback
 
-Workspaces are dynamic and arranged vertically.
-Every monitor has an independent set of workspaces, and there's always one empty workspace present all the way down.
+- Existing `~/.config/niri/config.kdl` files load and validate unchanged when `~/.config/roadbed/config.kdl` does not exist.
+- Roadbed exports both `ROADBED_SOCKET` and `NIRI_SOCKET` pointing to its IPC socket so Niri-compatible tools keep working.
+- Privileged `zlr_*_v1` globals are advertised only on `ROADBED_SHELL_SOCKET` (`0600`, same-UID `SO_PEERCRED`, non-sandboxed clients). Normal Wayland clients on `WAYLAND_DISPLAY` never see them.
+- `lamproom-roadbed-bin` installs `/usr/bin/roadbed` alongside `/usr/bin/niri`. In `depot`, `profiles.safe` always runs stock `/usr/bin/niri`.
 
-The workspace arrangement is preserved across disconnecting and connecting monitors where it makes sense.
-When a monitor disconnects, its workspaces will move to another monitor, but upon reconnection they will move back to the original monitor.
+## Install
 
-## Features
+On Arch Linux with `paru` configured for `Lamproom/pkgbuilds`:
 
-- Built from the ground up for scrollable tiling
-- [Dynamic workspaces](https://niri-wm.github.io/niri/Workspaces.html) like in GNOME
-- An [Overview](https://github.com/user-attachments/assets/379a5d1f-acdb-4c11-b36c-e85fd91f0995) that zooms out workspaces and windows
-- Built-in screenshot UI
-- Monitor and window screencasting through xdg-desktop-portal-gnome
-    - You can [block out](https://niri-wm.github.io/niri/Configuration%3A-Window-Rules.html#block-out-from) sensitive windows from screencasts
-    - [Dynamic cast target](https://niri-wm.github.io/niri/Screencasting.html#dynamic-screencast-target) that can change what it shows on the go
-- [Touchpad](https://github.com/niri-wm/niri/assets/1794388/946a910e-9bec-4cd1-a923-4a9421707515) and [mouse](https://github.com/niri-wm/niri/assets/1794388/8464e65d-4bf2-44fa-8c8e-5883355bd000) gestures
-- Group windows into [tabs](https://niri-wm.github.io/niri/Tabs.html)
-- Configurable layout: gaps, borders, struts, window sizes
-- [Gradient borders](https://niri-wm.github.io/niri/Configuration%3A-Layout.html#gradients) with Oklab and Oklch support
-- [Background blur](https://niri-wm.github.io/niri/Window-Effects.html) for windows and layer-shell surfaces
-- [Animations](https://github.com/niri-wm/niri/assets/1794388/ce178da2-af9e-4c51-876f-8709c241d95e) with support for [custom shaders](https://github.com/niri-wm/niri/assets/1794388/27a238d6-0a22-4692-b794-30dc7a626fad)
-- Live-reloading config
-- Works with [screen readers](https://niri-wm.github.io/niri/Accessibility.html)
+```sh
+paru -Sy --pkgbuilds
+paru -S lamproom-roadbed-bin
+```
 
-## Video Demo
+Validate a config without starting a session:
 
-https://github.com/niri-wm/niri/assets/1794388/bce834b0-f205-434e-a027-b373495f9729
+```sh
+roadbed validate -c ~/.config/niri/config.kdl
+roadbed validate -c /usr/share/doc/lamproom-roadbed-bin/examples/roadbed.kdl
+```
 
-Also check out these videos that showcase a lot of the niri functionality:
+## Development
 
-- [Niri Is My New Favorite Wayland Compositor](https://www.youtube.com/watch?v=DeYx2exm04M) by Brodie Robertson
-- [How Is niri This Good? Live Demo + Config](https://www.youtube.com/watch?v=7XmD5UyyhZQ) by Nick Janetakis
+```sh
+git config core.hooksPath .githooks
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked --exclude niri-visual-tests
+```
 
-## Status
+## License
 
-Niri is stable for day-to-day use and does most things expected of a Wayland compositor.
-Many people are daily-driving niri, and are happy to help in our [Matrix channel].
-
-Give it a try!
-Follow the instructions on the [Getting Started](https://niri-wm.github.io/niri/Getting-Started.html) page.
-Grab a desktop shell like [Dux Modular Shell] or [Noctalia] (or build a more traditional setup): niri by itself is not a complete desktop environment.
-Also check out [awesome-niri], a list of niri-related links and projects.
-
-Here are some points you may have questions about:
-
-- **Multi-monitor**: yes, a core part of the design from the very start. Mixed DPI works.
-- **Fractional scaling**: yes, plus all niri UI stays pixel-perfect.
-- **NVIDIA**: seems to work fine.
-- **Floating windows**: yes, starting from niri 25.01.
-- **Input devices**: niri supports tablets, touchpads, and touchscreens.
-You can map the tablet to a specific monitor, or use [OpenTabletDriver].
-We have touchpad gestures, but no touchscreen gestures yet.
-- **Wlr protocols**: yes, we have most of the important ones like layer-shell, gamma-control, screencopy.
-You can check on [wayland.app](https://wayland.app) at the bottom of each protocol's page.
-- **Performance**: while I run niri on beefy machines, I try to stay conscious of performance.
-I've seen someone use it fine on an Eee PC 900 from 2008, of all things.
-- **Xwayland**: [integrated](https://niri-wm.github.io/niri/Xwayland.html#using-xwayland-satellite) via xwayland-satellite starting from niri 25.08.
-
-## Media
-
-[niri: Making a Wayland compositor in Rust](https://youtu.be/Kmz8ODolnDg?list=PLRdS-n5seLRqrmWDQY4KDqtRMfIwU0U3T) · *December 2024*
-
-My talk from the 2024 Moscow RustCon about niri, and how I do randomized property testing and profiling, and measure input latency.
-The talk is in Russian, but I prepared full English subtitles that you can find in YouTube's subtitle language selector.
-
-[An interview with Ivan, the developer behind Niri](https://www.trommelspeicher.de/podcast/special_the_developer_behind_niri) · *June 2025*
-
-An interview by a German tech podcast Das Triumvirat (in English).
-We talk about niri development and history, and my experience building and maintaining niri.
-
-[A tour of the niri scrolling-tiling Wayland compositor](https://lwn.net/Articles/1025866/) · *July 2025*
-
-An LWN article with a nice overview and introduction to niri.
-
-[How to test a Wayland compositor?](https://youtu.be/w44fYK5z418?list=PLK4NE4dSsLlw) · *October 2026*
-
-My talk about some testing techniques used in niri: property-based tests, snapshot tests, client-server tests.
-The first half overlaps with my RustCon talk, the second half is new.
-The talk is in Russian, but I prepared full English subtitles that you can find in YouTube's subtitle language selector.
-
-## Contributing
-
-If you'd like to help with niri, there are plenty of both coding- and non-coding-related ways to do so.
-See [CONTRIBUTING.md](https://github.com/niri-wm/niri/blob/main/CONTRIBUTING.md) for an overview.
-
-## Inspiration
-
-Niri is heavily inspired by [PaperWM] which implements scrollable tiling on top of GNOME Shell.
-
-One of the reasons that prompted me to try writing my own compositor is being able to properly separate the monitors.
-Being a GNOME Shell extension, PaperWM has to work against Shell's global window coordinate space to prevent windows from overflowing.
-
-## Tile Scrollably Elsewhere
-
-Here are some other projects which implement a similar workflow:
-
-- [PaperWM]: scrollable tiling on top of GNOME Shell.
-- [karousel]: scrollable tiling on top of KDE.
-- [scroll](https://github.com/dawsers/scroll) and [papersway]: scrollable tiling on top of sway/i3.
-- [Hyprland](https://wiki.hypr.land/Configuring/Layouts/Scrolling-Layout/), [mango](https://mangowm.github.io/docs/wm/window-management/layouts#scroller-layout), [Umbriel](https://docs.noctalia.dev/umbriel/layout-scrolling/) have built-in scrolling layouts.
-- [Paneru] and [PaperWM.spoon]: scrollable tiling on top of macOS.
-
-## Contact
-
-Our main communication channel is a Matrix chat, feel free to join and ask a question: https://matrix.to/#/#niri:matrix.org
-
-We also have a community Discord server: https://discord.gg/vT8Sfjy7sx
-
-[PaperWM]: https://github.com/paperwm/PaperWM
-[waybar]: https://github.com/Alexays/Waybar
-[fuzzel]: https://codeberg.org/dnkl/fuzzel
-[awesome-niri]: https://github.com/niri-wm/awesome-niri
-[karousel]: https://github.com/peterfajdiga/karousel
-[papersway]: https://spwhitton.name/tech/code/papersway/
-[Paneru]: https://github.com/karinushka/paneru
-[PaperWM.spoon]: https://github.com/mogenson/PaperWM.spoon
-[Matrix channel]: https://matrix.to/#/#niri:matrix.org
-[OpenTabletDriver]: https://opentabletdriver.net/
-[Dux Modular Shell]: https://duxlabs.dev/
-[Noctalia]: https://noctalia.dev/
+GPL-3.0-or-later, matching upstream Niri. See [LICENSE](LICENSE).

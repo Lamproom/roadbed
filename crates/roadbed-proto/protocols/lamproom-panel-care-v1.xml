@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="lamproom_panel_care_v1">
+  <copyright>
+    Copyright (C) 2026 Nathaniel Inman
+    SPDX-License-Identifier: GPL-3.0-or-later
+  </copyright>
+
+  <description summary="OLED panel care, micro-shift, solid-black blanking, and idle inhibitors">
+    Privileged protocol advertised only on roadbed-shell.sock for Layover.
+    Exposes per-output static-zone dwell telemetry, integer micro-shift state,
+    atomic KMS solid-black blanking that preserves DisplayPort links, and active
+    idle inhibitor owners.
+  </description>
+
+  <interface name="zlr_panel_care_v1" version="1">
+    <request name="destroy" type="destructor"/>
+
+    <request name="set_blank">
+      <description summary="blank or unblank output with KMS solid black without dropping DP link"/>
+      <arg name="output_name" type="string" allow-null="true" summary="null for all outputs"/>
+      <arg name="blanked" type="uint" summary="0=active, 1=solid black"/>
+    </request>
+
+    <request name="set_micro_shift">
+      <arg name="max_px" type="int"/>
+      <arg name="interval_secs" type="uint"/>
+    </request>
+
+    <request name="query_status"/>
+
+    <request name="query_idle_inhibitors"/>
+
+    <event name="status">
+      <arg name="output_name" type="string"/>
+      <arg name="shift_x" type="int"/>
+      <arg name="shift_y" type="int"/>
+      <arg name="blanked" type="uint"/>
+      <arg name="static_dwell_secs" type="uint"/>
+      <arg name="peak_zone_label" type="string"/>
+    </event>
+
+    <event name="idle_inhibitor">
+      <arg name="app_id" type="string"/>
+      <arg name="title" type="string"/>
+      <arg name="pid" type="int"/>
+      <arg name="output_name" type="string" allow-null="true"/>
+    </event>
+
+    <event name="idle_inhibitors_done"/>
+  </interface>
+</protocol>

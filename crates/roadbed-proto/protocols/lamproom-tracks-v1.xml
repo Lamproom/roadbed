@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="lamproom_tracks_v1">
+  <copyright>
+    Copyright (C) 2026 Nathaniel Inman
+    SPDX-License-Identifier: GPL-3.0-or-later
+  </copyright>
+
+  <description summary="project and Waybill-bound Tracks and session profile control">
+    Privileged protocol advertised only on roadbed-shell.sock for Gantry, Depot,
+    Concourse, Waybill, and Switchyard. Binds repos, workspaces, and lamp states
+    into named Tracks and coordinates atomic desk/game/safe profile switching.
+  </description>
+
+  <interface name="zlr_tracks_manager_v1" version="1">
+    <enum name="lamp_state">
+      <entry name="idle" value="0"/>
+      <entry name="active" value="1"/>
+      <entry name="warn" value="2"/>
+      <entry name="alarm" value="3"/>
+      <entry name="ok" value="4"/>
+    </enum>
+
+    <request name="destroy" type="destructor"/>
+
+    <request name="upsert_track">
+      <arg name="track_id" type="string"/>
+      <arg name="name" type="string"/>
+      <arg name="project" type="string"/>
+      <arg name="repo_path" type="string"/>
+    </request>
+
+    <request name="activate_track">
+      <arg name="track_id" type="string"/>
+    </request>
+
+    <request name="set_track_lamp">
+      <arg name="track_id" type="string"/>
+      <arg name="state" type="uint" enum="lamp_state"/>
+    </request>
+
+    <request name="set_profile">
+      <arg name="profile" type="string" summary="desk, game, or safe"/>
+    </request>
+
+    <request name="list_tracks"/>
+
+    <event name="track">
+      <arg name="track_id" type="string"/>
+      <arg name="name" type="string"/>
+      <arg name="project" type="string"/>
+      <arg name="repo_path" type="string"/>
+      <arg name="active" type="uint"/>
+      <arg name="lamp" type="uint" enum="lamp_state"/>
+    </event>
+
+    <event name="tracks_done"/>
+
+    <event name="profile_changed">
+      <arg name="profile" type="string"/>
+    </event>
+  </interface>
+</protocol>

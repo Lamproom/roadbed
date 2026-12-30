@@ -1,0 +1,13 @@
+[package]
+name = "roadbed-trust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Trusted Attention overlay plane, hardware-only input grab, and privacy redaction"
+
+[dependencies]
+serde.workspace = true
+
+[lints]
+workspace = true

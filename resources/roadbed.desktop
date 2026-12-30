@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Roadbed
+Comment=A Lamproom-native Wayland compositor forked from Niri
+Exec=roadbed-session
+Type=Application
+DesktopNames=roadbed;niri

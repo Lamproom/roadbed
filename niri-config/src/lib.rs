@@ -40,6 +40,7 @@ pub mod layout;
 pub mod misc;
 pub mod output;
 pub mod recent_windows;
+pub mod roadbed;
 pub mod utils;
 pub mod window_rule;
 pub mod workspace;
@@ -57,6 +58,10 @@ pub use crate::misc::*;
 pub use crate::output::{Output, OutputName, Outputs, Position, Vrr};
 use crate::recent_windows::RecentWindowsPart;
 pub use crate::recent_windows::{MruDirection, MruFilter, MruPreviews, MruScope, RecentWindows};
+pub use crate::roadbed::{
+    Roadbed, RoadbedFx, RoadbedOled, RoadbedPart, RoadbedPbp, RoadbedPrivacy, RoadbedSiding,
+    RoadbedTracks, RoadbedTrust,
+};
 pub use crate::utils::FloatOrInt;
 use crate::utils::{expand_home_path, Flag, MergeWith as _};
 pub use crate::window_rule::{
@@ -92,6 +97,7 @@ pub struct Config {
     pub debug: Debug,
     pub workspaces: Vec<Workspace>,
     pub recent_windows: RecentWindows,
+    pub roadbed: Roadbed,
 }
 
 #[derive(Debug, Clone)]
@@ -207,6 +213,7 @@ where
                 "xwayland-satellite" => m_merge!(xwayland_satellite),
                 "switch-events" => m_merge!(switch_events),
                 "debug" => m_merge!(debug),
+                "roadbed" => m_merge!(roadbed),
 
                 // Multipart sections.
                 "output" => {
@@ -1470,7 +1477,7 @@ mod tests {
             "##,
         );
 
-        assert_debug_snapshot!(parsed, @r#"
+        assert_debug_snapshot!(parsed, @r##"
         Config {
             input: Input {
                 keyboard: Keyboard {
@@ -3021,8 +3028,66 @@ mod tests {
                     },
                 ],
             },
+            roadbed: Roadbed {
+                siding: RoadbedSiding {
+                    enabled: true,
+                    workspace_name: "10",
+                    default_hz: 60,
+                    focus_steal_immunity: true,
+                    token_ttl_secs: 60,
+                },
+                trust: RoadbedTrust {
+                    enabled: true,
+                    block_virtual_input: true,
+                    exclude_from_capture: true,
+                    allow_bins: [
+                        "broker-dialog",
+                        "credential-broker",
+                        "depot-polkit",
+                        "lamproom-polkit",
+                    ],
+                    dim_color: "#2e3440cc",
+                },
+                privacy: RoadbedPrivacy {
+                    enabled: true,
+                    default_mode: "solid",
+                    redact_app_ids: [
+                        "io.github.nathanielinman.BrokerDialog",
+                        "org.lamproom.SignalBox",
+                        "org.lamproom.Polkit",
+                        "org.keepassxc.KeePassXC",
+                        "Bitwarden",
+                    ],
+                },
+                oled: RoadbedOled {
+                    enabled: true,
+                    micro_shift_px: 2,
+                    shift_interval_secs: 180,
+                    keep_dp_link_on_blank: true,
+                },
+                pbp: RoadbedPbp {
+                    enabled: false,
+                    mode: "dual",
+                    outputs: [],
+                    physical_mm_override: None,
+                },
+                tracks: RoadbedTracks {
+                    enabled: true,
+                    default_profile: "desk",
+                },
+                fx: RoadbedFx {
+                    enabled: true,
+                    rounding_power: 2.0,
+                    ignore_alpha: 0.3,
+                    shadow_ignore_window: true,
+                    border_angle_deg_per_sec: 0.0,
+                    no_anim_namespaces: [
+                        "lineside-picker",
+                    ],
+                },
+            },
         }
-        "#);
+        "##);
     }
 
     fn diff_lines(expected: &str, actual: &str) -> String {

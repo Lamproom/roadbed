@@ -1,0 +1,2 @@
+PREPUSH_PLATFORMS="linux"
+PREPUSH_TEST_ARGS="--exclude niri-visual-tests"

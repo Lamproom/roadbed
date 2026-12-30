@@ -1,0 +1,13 @@
+[package]
+name = "roadbed-tracks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Project and Waybill-bound Track registry and session profile orchestration"
+
+[dependencies]
+serde.workspace = true
+
+[lints]
+workspace = true

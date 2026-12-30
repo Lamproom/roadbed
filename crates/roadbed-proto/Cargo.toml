@@ -1,0 +1,26 @@
+[package]
+name = "roadbed-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lamproom privileged Wayland protocol suite and shell socket security guard"
+
+[features]
+default = ["server", "client"]
+server = ["dep:wayland-server", "dep:wayland-backend", "dep:wayland-scanner"]
+client = ["dep:wayland-client", "dep:wayland-backend", "dep:wayland-scanner"]
+
+[dependencies]
+libc = "0.2.189"
+wayland-backend = { version = "0.3", optional = true }
+wayland-client = { version = "0.31.15", optional = true }
+wayland-scanner = { version = "0.31.11", optional = true }
+wayland-server = { version = "0.31.14", optional = true }
+
+[dev-dependencies]
+wayland-client = "0.31.15"
+wayland-server = "0.31.14"
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "roadbed-oled"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OLED dwell telemetry, integer micro-shift, solid-black blanking, and idle inhibitors"
+
+[dependencies]
+serde.workspace = true
+
+[lints]
+workspace = true

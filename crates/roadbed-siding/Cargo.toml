@@ -1,0 +1,13 @@
+[package]
+name = "roadbed-siding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Offscreen Siding workspaces, synthetic frame pacing, and drawer coordination"
+
+[dependencies]
+serde.workspace = true
+
+[lints]
+workspace = true
