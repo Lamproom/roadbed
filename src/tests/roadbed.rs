@@ -1219,6 +1219,223 @@ fn trusted_attention_releases_ime_forwarded_held_keys_on_entry() {
             KeyboardEvent::Enter { keys } => !keys.contains(&28),
             _ => true,
         }));
+
+    // Post-grab release (N6): IME holds key 28, releases its grab, then releases key 28.
+    vk.key(3, 28, wl_keyboard::KeyState::Pressed as u32);
+    f.roundtrip(id_b);
+    assert!(f
+        .niri()
+        .roadbed
+        .ime_forwarded_keys
+        .contains(&Keycode::new(36)));
+    f.client(id_b)
+        .state
+        .input_method_grab
+        .take()
+        .unwrap()
+        .release();
+    f.roundtrip(id_b);
+    vk.key(4, 28, wl_keyboard::KeyState::Released as u32);
+    f.roundtrip(id_b);
+    assert!(f.niri().roadbed.ime_forwarded_keys.is_empty());
+}
+
+#[test]
+fn trusted_attention_prunes_stale_virtual_mods_and_preserves_altgr_in_second_layout() {
+    let cfg = Config::parse(
+        Path::new("test.kdl"),
+        r#"
+input {
+    keyboard {
+        xkb {
+            layout "us,de"
+        }
+    }
+}
+"#,
+    )
+    .config
+    .unwrap();
+    let mut f = Fixture::with_config(cfg);
+    f.add_output(1, (1920, 1080));
+    let id_a = f.add_client();
+    let _surface_a = map_window(&mut f, id_a, Some("trust-ui"));
+    let trust_wl = f
+        .niri()
+        .layout
+        .windows()
+        .next()
+        .unwrap()
+        .1
+        .toplevel()
+        .wl_surface()
+        .clone();
+
+    let id_b = f.add_client();
+    let vk = f.client(id_b).state.virtual_keyboard();
+    let devnull = std::fs::File::open("/dev/null").unwrap();
+    use std::os::fd::AsFd as _;
+    vk.keymap(
+        wl_keyboard::KeymapFormat::NoKeymap as u32,
+        devnull.as_fd(),
+        0,
+    );
+
+    let exe = std::env::current_exe().unwrap();
+    let exe_id = ExeIdentity::from_path(&exe).unwrap();
+    f.niri()
+        .roadbed
+        .trust
+        .set_allow_bins(vec![exe.display().to_string()]);
+    f.niri()
+        .roadbed
+        .trust
+        .set_require_root_owned_for_tests(false);
+
+    // 1. Stale layout: start in de (1), virtual switches to us (0), user cycles de -> us.
+    let state = f.niri_state();
+    state
+        .niri
+        .seat
+        .get_keyboard()
+        .unwrap()
+        .with_xkb_state(state, |mut ctx| {
+            ctx.set_layout(smithay::input::keyboard::Layout(1));
+        });
+    vk.modifiers(0, 0, 0, 0);
+    f.roundtrip(id_b);
+    let state = f.niri_state();
+    state.do_action(
+        niri_config::Action::SwitchLayout(niri_ipc::LayoutSwitchTarget::Next),
+        false,
+        InputTime::from_micros(10),
+    );
+    state.do_action(
+        niri_config::Action::SwitchLayout(niri_ipc::LayoutSwitchTarget::Next),
+        false,
+        InputTime::from_micros(20),
+    );
+
+    // 2. Stale Caps Lock: Caps Lock ON, virtual clears to 0, user physically toggles ON then OFF.
+    let state = f.niri_state();
+    let kb = state.niri.seat.get_keyboard().unwrap();
+    let mut mods = kb.modifier_state();
+    mods.caps_lock = true;
+    kb.set_modifier_state(mods);
+    vk.modifiers(0, 0, 0, 0);
+    f.roundtrip(id_b);
+    let state = f.niri_state();
+    for (t, st) in [
+        (30, KeyState::Pressed),
+        (40, KeyState::Released),
+        (50, KeyState::Pressed),
+        (60, KeyState::Released),
+    ] {
+        state.process_input_event(InputEvent::<TestInputBackend>::Keyboard {
+            event: TestKeyboardKeyEvent {
+                time: InputTime::from_micros(t),
+                code: Keycode::new(66),
+                state: st,
+                count: 1,
+            },
+        });
+    }
+
+    let session = f
+        .niri()
+        .roadbed
+        .trust
+        .begin_session(101, Some(&exe_id), "sudo".into())
+        .unwrap();
+    f.niri()
+        .roadbed
+        .attention_wl_surfaces
+        .insert(session.surface_id, trust_wl.clone());
+    f.niri().roadbed.skip_missing_trust_handle = true;
+    f.niri_state().enter_roadbed_trust_grab();
+    let state = f.niri_state();
+    let kb = state.niri.seat.get_keyboard().unwrap();
+    let layout = kb.with_xkb_state(state, |ctx| ctx.xkb().lock().unwrap().active_layout().0);
+    assert_eq!(layout, 0, "stale virtual layout override must be pruned");
+    assert!(
+        !kb.modifier_state().caps_lock,
+        "stale virtual caps-lock override must be pruned"
+    );
+
+    // 3. Keymap reload clears virtual_mods.
+    assert!(f.niri().roadbed.trust.end_session(101));
+    f.niri().roadbed.clear_trust_badge();
+    vk.modifiers(0, 0, 0, 1);
+    f.roundtrip(id_b);
+    assert!(!f.niri().roadbed.virtual_mods.is_empty());
+    f.niri_state()
+        .set_xkb_config(smithay::input::keyboard::XkbConfig {
+            layout: "us,de",
+            ..Default::default()
+        });
+    assert!(f.niri().roadbed.virtual_mods.is_empty());
+
+    // 4. AltGr held in second layout (de) stays Mod5 (128), not Alt (8), and clears on release.
+    let state = f.niri_state();
+    state
+        .niri
+        .seat
+        .get_keyboard()
+        .unwrap()
+        .with_xkb_state(state, |mut ctx| {
+            ctx.set_layout(smithay::input::keyboard::Layout(1));
+        });
+    vk.modifiers(4, 0, 0, 1);
+    f.roundtrip(id_b);
+    let state = f.niri_state();
+    state.process_input_event(InputEvent::<TestInputBackend>::Keyboard {
+        event: TestKeyboardKeyEvent {
+            time: InputTime::from_micros(100),
+            code: Keycode::new(108),
+            state: KeyState::Pressed,
+            count: 1,
+        },
+    });
+    let session2 = f
+        .niri()
+        .roadbed
+        .trust
+        .begin_session(102, Some(&exe_id), "sudo".into())
+        .unwrap();
+    f.niri()
+        .roadbed
+        .attention_wl_surfaces
+        .insert(session2.surface_id, trust_wl);
+    f.niri_state().enter_roadbed_trust_grab();
+    let depressed = f
+        .niri()
+        .seat
+        .get_keyboard()
+        .unwrap()
+        .modifier_state()
+        .serialized
+        .depressed;
+    assert_eq!(depressed, 128, "AltGr in de layout must stay Mod5 (128)");
+    let state = f.niri_state();
+    state.process_input_event(InputEvent::<TestInputBackend>::Keyboard {
+        event: TestKeyboardKeyEvent {
+            time: InputTime::from_micros(120),
+            code: Keycode::new(108),
+            state: KeyState::Released,
+            count: 2,
+        },
+    });
+    assert_eq!(
+        f.niri()
+            .seat
+            .get_keyboard()
+            .unwrap()
+            .modifier_state()
+            .serialized
+            .depressed,
+        0,
+        "releasing AltGr must leave depressed == 0"
+    );
 }
 
 #[test]
@@ -1288,11 +1505,12 @@ window-rule {
     assert!(!f.niri().is_viewing_roadbed_siding());
     let wid = f.niri().roadbed.siding.windows()[0].window_id;
 
-    // Switch to workspace "10" (idx 1): viewing Siding must skip synthetic pacing (N4).
+    // Switch to workspace "10" (idx 1): viewing Siding must skip synthetic pacing (N4 / N5).
     f.niri().layout.switch_workspace_down(false);
     assert!(f.niri().is_viewing_roadbed_siding());
+    let seq_before = f.niri().roadbed.siding.windows()[0].frame_seq;
     let _ = f.niri().send_roadbed_siding_frames();
-    assert_eq!(f.niri().roadbed.siding.windows()[0].frame_seq, 0);
+    assert_eq!(f.niri().roadbed.siding.windows()[0].frame_seq, seq_before);
 
     // Promote via promote_roadbed_siding_window must move it off Siding and survive reconcile (R3-4).
     assert!(f.niri().promote_roadbed_siding_window(wid));
