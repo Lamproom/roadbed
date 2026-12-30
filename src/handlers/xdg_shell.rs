@@ -343,6 +343,10 @@ impl XdgShellHandler for State {
                 let _ = PopupManager::dismiss_popup(&root, &popup);
                 return;
             }
+        } else if self.niri.roadbed.trust.is_active() {
+            trace!("ignoring popup grab because Trusted Attention is active");
+            let _ = PopupManager::dismiss_popup(&root, &popup);
+            return;
         } else if self.niri.screenshot_ui.is_open() {
             trace!("ignoring popup grab because the screenshot UI is open");
             let _ = PopupManager::dismiss_popup(&root, &popup);

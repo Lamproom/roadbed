@@ -37,9 +37,18 @@ impl VirtualKeyboardHandler for State {
         match event {
             InputEvent::Keyboard { event } => {
                 let device = event.device();
+                self.niri
+                    .roadbed
+                    .virtual_keyboard_sources
+                    .insert(device.source());
                 let is_ime = self.is_input_method_virtual_keyboard(&device);
                 let is_release = event.state() == smithay::backend::input::KeyState::Released;
                 if !is_release && self.niri.roadbed_check_synthetic_input("virtual-keyboard") {
+                    return;
+                }
+                if self.niri.roadbed.trust.is_active() && is_ime {
+                    // Held virtual keys were already released at Trust entry; do not bypass
+                    // input_intercept into the Trust surface during an active session.
                     return;
                 }
                 if !self.niri.roadbed.trust.is_active() {
@@ -62,20 +71,29 @@ impl VirtualKeyboardHandler for State {
                 mods_locked,
                 group,
             }) => {
-                let keyboard = self.niri.seat.get_keyboard().unwrap();
-                let current_group = keyboard.with_xkb_state(self, |context| {
-                    context.xkb().lock().unwrap().active_layout().0
-                });
-                let is_clear = mods_depressed == 0
-                    && mods_latched == 0
-                    && mods_locked == 0
-                    && group == current_group;
-                if !is_clear
-                    && self
-                        .niri
-                        .roadbed_check_synthetic_input("virtual-keyboard-mods")
+                // Reject all virtual modifier requests during Trust so a client cannot
+                // clear physical Shift/Caps Lock or mutate layout mid-passphrase.
+                if self
+                    .niri
+                    .roadbed_check_synthetic_input("virtual-keyboard-mods")
                 {
                     return;
+                }
+                self.niri
+                    .roadbed
+                    .virtual_keyboard_sources
+                    .insert(device.source());
+                if !self.niri.roadbed.virtual_modifiers_dirty {
+                    let current_group = self
+                        .niri
+                        .seat
+                        .get_keyboard()
+                        .unwrap()
+                        .with_xkb_state(self, |context| {
+                            context.xkb().lock().unwrap().active_layout().0
+                        });
+                    self.niri.roadbed.pre_virtual_layout_group = Some(current_group);
+                    self.niri.roadbed.virtual_modifiers_dirty = true;
                 }
                 if !self.niri.roadbed.trust.is_active() {
                     self.activate_virtual_keyboard_keymap(&device);
@@ -89,7 +107,20 @@ impl VirtualKeyboardHandler for State {
             InputEvent::Special(VirtualKeyboardSpecialEvent::KeymapChanged { .. }) => {
                 // The new keymap will be activated by the next key or modifiers event.
             }
+            InputEvent::DeviceAdded { device } => {
+                self.niri
+                    .roadbed
+                    .virtual_keyboard_sources
+                    .insert(device.source());
+                self.process_input_event(InputEvent::<VirtualKeyboardBackend>::DeviceAdded {
+                    device,
+                });
+            }
             InputEvent::DeviceRemoved { device } => {
+                self.niri
+                    .roadbed
+                    .virtual_keyboard_sources
+                    .remove(&device.source());
                 // Restore the original keymap if this device is active. This is
                 // checked based on the device rather than on the keymap, since
                 // the client may have replaced its keymap after we activated it

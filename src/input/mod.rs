@@ -516,7 +516,9 @@ impl State {
         // Other accessibility-grabbed keys should still update our XKB state, but not cause any
         // other changes.
         #[cfg(feature = "dbus")]
-        let block = {
+        let block = if self.niri.roadbed.trust.is_active() {
+            KbMonBlock::Pass
+        } else {
             let block = self.a11y_process_key(
                 Duration::from_micros(time.micros()),
                 event.key_code(),
@@ -575,6 +577,31 @@ impl State {
 
                             let keyboard = state.niri.seat.get_keyboard().unwrap();
                             let serial = SERIAL_COUNTER.next_serial();
+                            if state.niri.roadbed.trust.is_active() {
+                                if let Some(trust_surface) = state.niri.roadbed_trust_surface() {
+                                    if keyboard.current_focus().as_ref() == Some(&trust_surface)
+                                        && keyboard.pressed_keys().contains(&key_code)
+                                    {
+                                        if let Some(client) =
+                                            smithay::reexports::wayland_server::Resource::client(
+                                                &trust_surface,
+                                            )
+                                        {
+                                            for kbd in keyboard.client_keyboards(&client) {
+                                                if smithay::reexports::wayland_server::Resource::version(&kbd) >= 10 {
+                                                    kbd.key(
+                                                        serial.into(),
+                                                        time.millis(),
+                                                        key_code.raw() - 8,
+                                                        smithay::reexports::wayland_server::protocol::wl_keyboard::KeyState::Repeated,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                return;
+                            }
                             keyboard.input_repeat(
                                 state,
                                 key_code,
@@ -805,6 +832,11 @@ impl State {
         if result.should_forward() {
             // Forward the key to client.
             if self.niri.roadbed.trust.is_active() {
+                if let Some(trust_surface) = self.niri.roadbed_trust_surface() {
+                    if keyboard.current_focus().as_ref() != Some(&trust_surface) {
+                        self.update_keyboard_focus();
+                    }
+                }
                 keyboard.input_forward_bypassing_grab(
                     self,
                     event.key_code(),

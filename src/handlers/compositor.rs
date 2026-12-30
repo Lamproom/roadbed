@@ -75,6 +75,18 @@ impl CompositorHandler for State {
             return;
         }
 
+        // Queue redraw on the pinned Trust output before any role-specific early return
+        // so Trust surfaces with xdg or layer roles never go stale on another output (R3-6).
+        let is_trust_root = self
+            .niri
+            .roadbed_trust_surface()
+            .is_some_and(|s| s == root_surface);
+        if is_trust_root {
+            if let Some(output) = self.niri.roadbed_trust_output().cloned() {
+                self.niri.queue_redraw(&output);
+            }
+        }
+
         if surface == &root_surface {
             // This is a root surface commit. It might have mapped a previously-unmapped toplevel.
             if let Entry::Occupied(entry) = self.niri.unmapped_windows.entry(surface.clone()) {
@@ -568,13 +580,8 @@ impl CompositorHandler for State {
         }
 
         // This might be a Trusted Attention surface (including bare wl_surface with no role).
-        if let Some(trust_surface) = self.niri.roadbed_trust_surface() {
-            if trust_surface == root_surface {
-                if let Some(output) = self.niri.roadbed_trust_output().cloned() {
-                    self.niri.queue_redraw(&output);
-                }
-                return;
-            }
+        if is_trust_root {
+            return;
         }
 
         // This message can trigger for lock surfaces that had a commit right after we unlocked

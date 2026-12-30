@@ -1502,7 +1502,12 @@ impl State {
         };
 
         let keyboard = self.niri.seat.get_keyboard().unwrap();
-        if self.niri.keyboard_focus != focus {
+        let trust_focus_desynced = matches!(
+            &focus,
+            KeyboardFocus::TrustedAttention { surface }
+                if keyboard.current_focus().as_ref() != Some(surface)
+        );
+        if self.niri.keyboard_focus != focus || trust_focus_desynced {
             trace!(
                 "keyboard focus changed from {:?} to {:?}",
                 self.niri.keyboard_focus,
@@ -2433,6 +2438,30 @@ impl State {
             }
         }
         self.restore_configured_keymap();
+        self.niri.key_repeat.stop();
+        let keyboard = self.niri.seat.get_keyboard().unwrap();
+        let sources: Vec<_> = self
+            .niri
+            .roadbed
+            .virtual_keyboard_sources
+            .iter()
+            .copied()
+            .collect();
+        for source in sources {
+            keyboard.release_source(self, source);
+        }
+        if self.niri.roadbed.virtual_modifiers_dirty {
+            let group = self
+                .niri
+                .roadbed
+                .pre_virtual_layout_group
+                .take()
+                .unwrap_or(0);
+            self.niri.roadbed.virtual_modifiers_dirty = false;
+            keyboard.with_xkb_state(self, |mut context| {
+                context.set_modifier_mask(0, 0, 0, group);
+            });
+        }
         self.niri.roadbed.trust_output = self.niri.layout.active_output().cloned();
         self.niri.roadbed_sync_privacy_all();
         self.update_keyboard_focus();
@@ -3429,6 +3458,63 @@ impl Niri {
             .active_workspace()
             .and_then(|ws| ws.name())
             .is_some_and(|n| n == &self.roadbed.siding.workspace_name)
+    }
+
+    /// Moves a Siding window off the Siding workspace onto the active workspace
+    /// (or the first non-Siding workspace if Siding itself is currently active)
+    /// and removes it from Siding tracking so reconciliation does not re-add it.
+    pub fn promote_roadbed_siding_window(&mut self, window_id: u64) -> bool {
+        let Some(window) = self.find_window_by_id(MappedId::specific(window_id)) else {
+            self.roadbed.siding.remove_window(window_id);
+            self.roadbed.siding_handles.remove(&window_id);
+            return false;
+        };
+        let Some(active_output) = self.layout.active_output().cloned() else {
+            return false;
+        };
+        let target_idx = {
+            let Some(mon) = self.layout.monitor_for_output(&active_output) else {
+                return false;
+            };
+            if !self.is_viewing_roadbed_siding() {
+                mon.active_workspace_idx()
+            } else {
+                let siding_name = self.roadbed.siding.workspace_name.as_str();
+                self.layout
+                    .workspaces()
+                    .find(|(m, _, ws)| {
+                        m.is_some_and(|m| m.output() == &active_output)
+                            && ws.name().map(String::as_str) != Some(siding_name)
+                    })
+                    .map(|(_, idx, _)| idx)
+                    .unwrap_or(0)
+            }
+        };
+        let same_output = window.toplevel().is_some_and(|tl| {
+            self.layout
+                .find_window_and_output(tl.wl_surface())
+                .and_then(|(_, o)| o)
+                == Some(&active_output)
+        });
+        if same_output {
+            self.layout.move_to_workspace(
+                Some(&window),
+                target_idx,
+                crate::layout::ActivateWindow::Yes,
+            );
+        } else {
+            self.layout.move_to_output(
+                Some(&window),
+                &active_output,
+                Some(target_idx),
+                crate::layout::ActivateWindow::Yes,
+            );
+        }
+        self.roadbed.siding.remove_window(window_id);
+        self.roadbed.siding_handles.remove(&window_id);
+        self.reconcile_roadbed_siding();
+        self.queue_redraw_all();
+        true
     }
 
     /// Reconciles Siding membership against each window's current workspace so
@@ -8504,7 +8590,7 @@ impl Niri {
             return;
         };
 
-        if self.window_mru_ui.is_open() {
+        if self.window_mru_ui.is_open() || self.roadbed.trust.is_active() {
             return;
         }
 

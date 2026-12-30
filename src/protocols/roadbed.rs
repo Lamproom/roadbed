@@ -367,8 +367,7 @@ impl Dispatch<ZlrSidingWindowV1, SidingWindowData> for State {
                     .set_window_muted(data.window_id, muted != 0);
             }
             zlr_siding_window_v1::Request::Promote => {
-                state.niri.roadbed.siding.remove_window(data.window_id);
-                state.niri.roadbed.siding_handles.remove(&data.window_id);
+                state.niri.promote_roadbed_siding_window(data.window_id);
             }
             zlr_siding_window_v1::Request::Destroy => {
                 state.niri.roadbed.siding_handles.remove(&data.window_id);

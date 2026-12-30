@@ -71,6 +71,13 @@ pub struct RoadbedState {
     pub next_attention_id: u64,
     /// Output to which the active Trusted Attention surface is pinned.
     pub trust_output: Option<smithay::output::Output>,
+    /// Auxiliary keyboard sources seen from `zwp_virtual_keyboard_v1`, released on Trust entry.
+    pub virtual_keyboard_sources:
+        std::collections::HashSet<smithay::input::keyboard::KeyboardSource>,
+    /// True once a virtual keyboard has mutated seat modifiers or layout group.
+    pub virtual_modifiers_dirty: bool,
+    /// Active layout group saved before the first virtual keyboard modifier event.
+    pub pre_virtual_layout_group: Option<u32>,
     /// Allows in-process unit tests that bypass `zlr_attention_surface_v1` to keep
     /// synthetic sessions alive across the 16 ms prune timer.
     #[cfg(test)]
@@ -132,6 +139,9 @@ impl RoadbedState {
             trust_badge_cache: RefCell::new(None),
             next_attention_id: 1,
             trust_output: None,
+            virtual_keyboard_sources: std::collections::HashSet::new(),
+            virtual_modifiers_dirty: false,
+            pre_virtual_layout_group: None,
             #[cfg(test)]
             skip_missing_trust_handle: false,
         }
