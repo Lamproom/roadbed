@@ -162,7 +162,7 @@ mod tests {
             "roadbed".into(),
             "Roadbed".into(),
             "roadbed".into(),
-            "/home/nate/Sites/roadbed".into(),
+            "/srv/repos/roadbed".into(),
         );
         assert!(reg.activate_track("roadbed"));
         assert!(reg.set_lamp("roadbed", LampState::Active));
