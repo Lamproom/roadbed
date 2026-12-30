@@ -473,7 +473,7 @@ impl Mapped {
             contents,
             contents_with_blocked_out_bg: None,
             blocked_out_contents,
-            block_out_from: self.rules().block_out_from,
+            block_out_from: self.roadbed_block_out.or(self.rules.block_out_from),
             size,
             texture: Default::default(),
             texture_with_blocked_out_bg: Default::default(),
@@ -770,11 +770,17 @@ impl LayoutElement for Mapped {
         alpha: f32,
         push: &mut dyn FnMut(LayoutElementRenderElement<R>),
     ) {
-        if ctx.target.should_hide(self.rules.block_out_from) {
+        if ctx
+            .target
+            .should_hide(self.roadbed_block_out.or(self.rules.block_out_from))
+        {
             return;
         }
 
-        if ctx.target.should_block_out(self.rules.block_out_from) {
+        if ctx
+            .target
+            .should_block_out(self.roadbed_block_out.or(self.rules.block_out_from))
+        {
             let mut buffer = self.block_out_buffer.borrow_mut();
             buffer.resize(self.window.geometry().size.to_f64());
             let elem =
@@ -805,7 +811,10 @@ impl LayoutElement for Mapped {
         xray_pos: XrayPos,
         push: &mut dyn FnMut(LayoutElementRenderElement<R>),
     ) {
-        if ctx.target.should_block_out(self.rules.block_out_from) {
+        if ctx
+            .target
+            .should_block_out(self.roadbed_block_out.or(self.rules.block_out_from))
+        {
             return;
         }
 
@@ -875,7 +884,9 @@ impl LayoutElement for Mapped {
         xray_pos: XrayPos,
         push: &mut dyn FnMut(BackgroundEffectElement),
     ) {
-        let should_block_out = ctx.target.should_block_out(self.rules.block_out_from);
+        let should_block_out = ctx
+            .target
+            .should_block_out(self.roadbed_block_out.or(self.rules.block_out_from));
         background_effect::render_for_tile(
             ctx,
             None,

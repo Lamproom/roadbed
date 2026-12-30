@@ -1832,6 +1832,9 @@ impl State {
                 .set_host_cursor_visible(config.debug.nested_show_host_cursor);
         }
 
+        let roadbed_config_update = (config.roadbed != old_config.roadbed)
+            .then(|| config.roadbed.clone());
+
         // We need &mut self to reload the xkb config, so just store it here.
         if config.input.keyboard.xkb != old_config.input.keyboard.xkb {
             reload_xkb = true;
@@ -1990,6 +1993,11 @@ impl State {
 
         // Release the borrow.
         drop(old_config);
+
+        if let Some(rb) = roadbed_config_update {
+            self.niri.roadbed.update_config(&rb);
+            self.niri.roadbed_sync_privacy_all();
+        }
 
         // Now with a &mut self we can reload the xkb config.
         if reload_xkb {
@@ -4937,6 +4945,34 @@ impl Niri {
                 })
             });
         self.idle_notifier_state.set_is_inhibited(is_inhibited);
+
+        let mut inhibitors = Vec::new();
+        for surface in &self.idle_inhibiting_surfaces {
+            let output_name =
+                with_states(surface, |states| surface_primary_scanout_output(surface, states))
+                    .map(|o| o.name());
+            let (app_id, title, pid) = self
+                .layout
+                .find_window_and_output(surface)
+                .map(|(mapped, _)| {
+                    let (a, t) = crate::utils::with_toplevel_role(mapped.toplevel(), |role| {
+                        (
+                            role.app_id.clone().unwrap_or_default(),
+                            role.title.clone().unwrap_or_default(),
+                        )
+                    });
+                    let p = mapped.credentials().map(|c| c.pid).unwrap_or(0);
+                    (a, t, p)
+                })
+                .unwrap_or_default();
+            inhibitors.push(roadbed_oled::IdleInhibitorInfo {
+                app_id,
+                title,
+                pid,
+                output_name,
+            });
+        }
+        self.roadbed.oled.replace_inhibitors(inhibitors);
     }
 
     pub fn refresh_window_states(&mut self, backend: &Backend) {

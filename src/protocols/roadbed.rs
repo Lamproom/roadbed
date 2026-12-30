@@ -3,17 +3,22 @@
 
 use std::sync::Mutex;
 
+use roadbed_pbp::TopologyMode;
 use roadbed_proto::security::PrivilegedClientGate;
 use roadbed_proto::server::attention::zlr_attention_manager_v1::{self, ZlrAttentionManagerV1};
 use roadbed_proto::server::attention::zlr_attention_surface_v1::{self, ZlrAttentionSurfaceV1};
 use roadbed_proto::server::drawer::zlr_drawer_manager_v1::{self, ZlrDrawerManagerV1};
 use roadbed_proto::server::drawer::zlr_drawer_surface_v1::{self, ZlrDrawerSurfaceV1};
+use roadbed_proto::server::panel_care::zlr_panel_care_v1::{self, ZlrPanelCareV1};
+use roadbed_proto::server::pbp::zlr_pbp_manager_v1::{self, ZlrPbpManagerV1};
 use roadbed_proto::server::privacy::zlr_privacy_manager_v1::{self, ZlrPrivacyManagerV1};
 use roadbed_proto::server::privacy::zlr_privacy_surface_v1::{self, ZlrPrivacySurfaceV1};
 use roadbed_proto::server::siding::zlr_siding_manager_v1::{self, ZlrSidingManagerV1};
 use roadbed_proto::server::siding::zlr_siding_token_v1::{self, ZlrSidingTokenV1};
 use roadbed_proto::server::siding::zlr_siding_window_v1::{self, ZlrSidingWindowV1};
+use roadbed_proto::server::tracks::zlr_tracks_manager_v1::{self, ZlrTracksManagerV1};
 use roadbed_siding::{compute_drawer_rect, AnchorSpec, DrawerEdge};
+use roadbed_tracks::LampState;
 use roadbed_trust::{RedactionMode, TrustError};
 use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -44,6 +49,9 @@ pub struct RoadbedProtocolsState {
     pub siding_global: GlobalId,
     pub attention_global: GlobalId,
     pub privacy_global: GlobalId,
+    pub panel_care_global: GlobalId,
+    pub pbp_global: GlobalId,
+    pub tracks_global: GlobalId,
 }
 
 impl RoadbedProtocolsState {
@@ -53,11 +61,17 @@ impl RoadbedProtocolsState {
         let attention_global =
             display.create_global::<State, ZlrAttentionManagerV1, _>(1, EmptyData);
         let privacy_global = display.create_global::<State, ZlrPrivacyManagerV1, _>(1, EmptyData);
+        let panel_care_global = display.create_global::<State, ZlrPanelCareV1, _>(1, EmptyData);
+        let pbp_global = display.create_global::<State, ZlrPbpManagerV1, _>(1, EmptyData);
+        let tracks_global = display.create_global::<State, ZlrTracksManagerV1, _>(1, EmptyData);
         Self {
             drawer_global,
             siding_global,
             attention_global,
             privacy_global,
+            panel_care_global,
+            pbp_global,
+            tracks_global,
         }
     }
 }
@@ -579,6 +593,258 @@ impl Dispatch<ZlrPrivacySurfaceV1, PrivacySurfaceData> for State {
                 mapped.set_roadbed_block_out(block_out);
                 state.niri.queue_redraw_all();
             }
+        }
+    }
+}
+
+impl GlobalDispatch<ZlrPanelCareV1, EmptyData> for State {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZlrPanelCareV1>,
+        _data: &EmptyData,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+
+    fn can_view(client: Client, _data: &EmptyData) -> bool {
+        client_is_privileged_shell(&client)
+    }
+}
+
+impl Dispatch<ZlrPanelCareV1, ()> for State {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZlrPanelCareV1,
+        request: zlr_panel_care_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zlr_panel_care_v1::Request::SetBlank {
+                output_name,
+                blanked,
+            } => {
+                state
+                    .niri
+                    .roadbed
+                    .oled
+                    .set_blank(output_name.as_deref(), blanked != 0);
+                state.niri.queue_redraw_all();
+            }
+            zlr_panel_care_v1::Request::SetMicroShift {
+                max_px,
+                interval_secs,
+            } => {
+                state
+                    .niri
+                    .roadbed
+                    .oled
+                    .set_micro_shift(max_px, u64::from(interval_secs));
+            }
+            zlr_panel_care_v1::Request::QueryStatus => {
+                let outputs: Vec<String> = state
+                    .niri
+                    .global_space
+                    .outputs()
+                    .map(|o| o.name())
+                    .collect();
+                for s in state.niri.roadbed.oled.statuses(&outputs) {
+                    resource.status(
+                        s.output_name,
+                        s.shift_x,
+                        s.shift_y,
+                        u32::from(s.blanked),
+                        s.static_dwell_secs as u32,
+                        s.peak_zone_label,
+                    );
+                }
+            }
+            zlr_panel_care_v1::Request::QueryIdleInhibitors => {
+                state.niri.refresh_idle_inhibit();
+                for inh in state.niri.roadbed.oled.inhibitors() {
+                    resource.idle_inhibitor(
+                        inh.app_id.clone(),
+                        inh.title.clone(),
+                        inh.pid,
+                        inh.output_name.clone(),
+                    );
+                }
+                resource.idle_inhibitors_done();
+            }
+            zlr_panel_care_v1::Request::Destroy => {}
+            _ => {}
+        }
+    }
+}
+
+impl GlobalDispatch<ZlrPbpManagerV1, EmptyData> for State {
+    fn bind(
+        state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZlrPbpManagerV1>,
+        _data: &EmptyData,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let mgr = data_init.init(resource, ());
+        let pbp = &state.niri.roadbed.pbp;
+        let mode = match pbp.mode {
+            TopologyMode::Dual => zlr_pbp_manager_v1::TopologyMode::Dual,
+            TopologyMode::Span32x9 => zlr_pbp_manager_v1::TopologyMode::Span32x9,
+            TopologyMode::FocusCenterRails => zlr_pbp_manager_v1::TopologyMode::FocusCenterRails,
+        };
+        mgr.state(
+            mode,
+            pbp.primary_output.clone(),
+            pbp.secondary_output.clone(),
+            pbp.physical_width_mm,
+            pbp.physical_height_mm,
+        );
+    }
+
+    fn can_view(client: Client, _data: &EmptyData) -> bool {
+        client_is_privileged_shell(&client)
+    }
+}
+
+impl Dispatch<ZlrPbpManagerV1, ()> for State {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZlrPbpManagerV1,
+        request: zlr_pbp_manager_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zlr_pbp_manager_v1::Request::SetMode { mode } => {
+                let mode = match mode {
+                    WEnum::Value(m) => TopologyMode::from_u32(m as u32),
+                    WEnum::Unknown(v) => TopologyMode::from_u32(v),
+                };
+                state.niri.roadbed.pbp.set_mode(mode);
+                state.niri.queue_redraw_all();
+            }
+            zlr_pbp_manager_v1::Request::QueryState => {
+                let pbp = &state.niri.roadbed.pbp;
+                let mode = match pbp.mode {
+                    TopologyMode::Dual => zlr_pbp_manager_v1::TopologyMode::Dual,
+                    TopologyMode::Span32x9 => zlr_pbp_manager_v1::TopologyMode::Span32x9,
+                    TopologyMode::FocusCenterRails => {
+                        zlr_pbp_manager_v1::TopologyMode::FocusCenterRails
+                    }
+                };
+                resource.state(
+                    mode,
+                    pbp.primary_output.clone(),
+                    pbp.secondary_output.clone(),
+                    pbp.physical_width_mm,
+                    pbp.physical_height_mm,
+                );
+            }
+            zlr_pbp_manager_v1::Request::BeginOutputTx => {
+                let tx_id = state.niri.roadbed.pbp.begin_tx();
+                resource.tx_result(tx_id, 1, String::from("transaction started"));
+            }
+            zlr_pbp_manager_v1::Request::CommitOutputTx { tx_id } => {
+                match state.niri.roadbed.pbp.commit_tx(tx_id) {
+                    Ok(mode) => {
+                        resource.tx_result(tx_id, 1, format!("committed {}", mode.as_str()));
+                    }
+                    Err(msg) => resource.tx_result(tx_id, 0, msg),
+                }
+            }
+            zlr_pbp_manager_v1::Request::RollbackOutputTx { tx_id } => {
+                match state.niri.roadbed.pbp.rollback_tx(tx_id) {
+                    Ok(mode) => {
+                        resource.tx_result(tx_id, 1, format!("rolled back to {}", mode.as_str()));
+                    }
+                    Err(msg) => resource.tx_result(tx_id, 0, msg),
+                }
+            }
+            zlr_pbp_manager_v1::Request::Destroy => {}
+            _ => {}
+        }
+    }
+}
+
+impl GlobalDispatch<ZlrTracksManagerV1, EmptyData> for State {
+    fn bind(
+        state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZlrTracksManagerV1>,
+        _data: &EmptyData,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let mgr = data_init.init(resource, ());
+        mgr.profile_changed(state.niri.roadbed.tracks.profile().to_owned());
+    }
+
+    fn can_view(client: Client, _data: &EmptyData) -> bool {
+        client_is_privileged_shell(&client)
+    }
+}
+
+impl Dispatch<ZlrTracksManagerV1, ()> for State {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZlrTracksManagerV1,
+        request: zlr_tracks_manager_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zlr_tracks_manager_v1::Request::UpsertTrack {
+                track_id,
+                name,
+                project,
+                repo_path,
+            } => {
+                state
+                    .niri
+                    .roadbed
+                    .tracks
+                    .upsert_track(track_id, name, project, repo_path);
+            }
+            zlr_tracks_manager_v1::Request::ActivateTrack { track_id } => {
+                state.niri.roadbed.tracks.activate_track(&track_id);
+            }
+            zlr_tracks_manager_v1::Request::SetTrackLamp { track_id, state: lamp } => {
+                let lamp = match lamp {
+                    WEnum::Value(l) => LampState::from_u32(l as u32),
+                    WEnum::Unknown(v) => LampState::from_u32(v),
+                };
+                state.niri.roadbed.tracks.set_lamp(&track_id, lamp);
+            }
+            zlr_tracks_manager_v1::Request::SetProfile { profile } => {
+                if let Ok(applied) = state.niri.roadbed.tracks.set_profile(&profile) {
+                    resource.profile_changed(applied);
+                }
+            }
+            zlr_tracks_manager_v1::Request::ListTracks => {
+                for t in state.niri.roadbed.tracks.tracks() {
+                    let lamp = match t.lamp {
+                        LampState::Idle => zlr_tracks_manager_v1::LampState::Idle,
+                        LampState::Active => zlr_tracks_manager_v1::LampState::Active,
+                        LampState::Warn => zlr_tracks_manager_v1::LampState::Warn,
+                        LampState::Alarm => zlr_tracks_manager_v1::LampState::Alarm,
+                        LampState::Ok => zlr_tracks_manager_v1::LampState::Ok,
+                    };
+                    resource.track(t.id, t.name, t.project, t.repo_path, u32::from(t.active), lamp);
+                }
+                resource.tracks_done();
+            }
+            zlr_tracks_manager_v1::Request::Destroy => {}
+            _ => {}
         }
     }
 }

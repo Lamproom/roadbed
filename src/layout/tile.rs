@@ -1154,7 +1154,9 @@ impl<W: LayoutElement> Tile<W> {
                     // elements.
                     let clip_to_geometry =
                         if ctx.target.should_block_out(resize.snapshot.block_out_from)
-                            && ctx.target.should_block_out(rules.block_out_from)
+                            && ctx
+                                .target
+                                .should_block_out(self.window.effective_block_out_from())
                         {
                             true
                         } else {

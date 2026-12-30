@@ -473,7 +473,7 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
                         .as_ref()
                         .map(|p| p.display().to_string()),
                     siding_workspace: state.niri.roadbed.siding.workspace_name.clone(),
-                    active_profile: state.niri.roadbed.active_profile.clone(),
+                    active_profile: state.niri.roadbed.tracks.profile().to_owned(),
                     active_drawer: state.niri.roadbed.drawers.active_drawer().map(str::to_owned),
                     trust_active: state.niri.roadbed.trust.is_active(),
                     blocked_focus_steals: state.niri.roadbed.siding.blocked_steals(),
@@ -633,6 +633,153 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
                 .await
                 .map_err(|_| String::from("error reading privacy status"))?;
             Response::RoadbedPrivacyStatus(status)
+        }
+        Request::RoadbedOledStatus => {
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                let outputs: Vec<String> = state
+                    .niri
+                    .global_space
+                    .outputs()
+                    .map(|o| o.name())
+                    .collect();
+                let statuses = state
+                    .niri
+                    .roadbed
+                    .oled
+                    .statuses(&outputs)
+                    .into_iter()
+                    .map(|s| niri_ipc::roadbed::RoadbedOledOutput {
+                        output_name: s.output_name,
+                        shift_x: s.shift_x,
+                        shift_y: s.shift_y,
+                        blanked: s.blanked,
+                        static_dwell_secs: s.static_dwell_secs,
+                        peak_zone_label: s.peak_zone_label,
+                    })
+                    .collect();
+                let _ = tx.send_blocking(statuses);
+            });
+            let statuses = rx
+                .recv()
+                .await
+                .map_err(|_| String::from("error reading OLED status"))?;
+            Response::RoadbedOledStatus(statuses)
+        }
+        Request::RoadbedOledBlank { output, blanked } => {
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                state.niri.roadbed.oled.set_blank(output.as_deref(), blanked);
+                state.niri.queue_redraw_all();
+                let _ = tx.send_blocking(());
+            });
+            rx.recv()
+                .await
+                .map_err(|_| String::from("error toggling OLED blank state"))?;
+            Response::Handled
+        }
+        Request::RoadbedIdleInhibitors => {
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                state.niri.refresh_idle_inhibit();
+                let list = state
+                    .niri
+                    .roadbed
+                    .oled
+                    .inhibitors()
+                    .iter()
+                    .map(|i| niri_ipc::roadbed::RoadbedIdleInhibitor {
+                        app_id: i.app_id.clone(),
+                        title: i.title.clone(),
+                        pid: i.pid,
+                        output_name: i.output_name.clone(),
+                    })
+                    .collect();
+                let _ = tx.send_blocking(list);
+            });
+            let list = rx
+                .recv()
+                .await
+                .map_err(|_| String::from("error reading idle inhibitors"))?;
+            Response::RoadbedIdleInhibitors(list)
+        }
+        Request::RoadbedPbpState => {
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                let pbp = &state.niri.roadbed.pbp;
+                let _ = tx.send_blocking(niri_ipc::roadbed::RoadbedPbpState {
+                    mode: pbp.mode.as_str().to_owned(),
+                    primary_output: pbp.primary_output.clone(),
+                    secondary_output: pbp.secondary_output.clone(),
+                    physical_width_mm: pbp.physical_width_mm,
+                    physical_height_mm: pbp.physical_height_mm,
+                });
+            });
+            let st = rx
+                .recv()
+                .await
+                .map_err(|_| String::from("error reading PBP state"))?;
+            Response::RoadbedPbpState(st)
+        }
+        Request::RoadbedPbpSetMode { mode } => {
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                let parsed = roadbed_pbp::TopologyMode::parse(&mode);
+                state.niri.roadbed.pbp.set_mode(parsed);
+                state.niri.queue_redraw_all();
+                let pbp = &state.niri.roadbed.pbp;
+                let _ = tx.send_blocking(niri_ipc::roadbed::RoadbedPbpState {
+                    mode: pbp.mode.as_str().to_owned(),
+                    primary_output: pbp.primary_output.clone(),
+                    secondary_output: pbp.secondary_output.clone(),
+                    physical_width_mm: pbp.physical_width_mm,
+                    physical_height_mm: pbp.physical_height_mm,
+                });
+            });
+            let st = rx
+                .recv()
+                .await
+                .map_err(|_| String::from("error setting PBP mode"))?;
+            Response::RoadbedPbpState(st)
+        }
+        Request::RoadbedTracks => {
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                let tracks = state
+                    .niri
+                    .roadbed
+                    .tracks
+                    .tracks()
+                    .into_iter()
+                    .map(|t| niri_ipc::roadbed::RoadbedTrack {
+                        id: t.id,
+                        name: t.name,
+                        project: t.project,
+                        repo_path: t.repo_path,
+                        workspace_ids: t.workspace_ids,
+                        lamp: t.lamp.as_str().to_owned(),
+                        active: t.active,
+                    })
+                    .collect();
+                let _ = tx.send_blocking(tracks);
+            });
+            let tracks = rx
+                .recv()
+                .await
+                .map_err(|_| String::from("error listing tracks"))?;
+            Response::RoadbedTracks(tracks)
+        }
+        Request::RoadbedProfile { profile } => {
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                let res = state.niri.roadbed.tracks.set_profile(&profile);
+                let _ = tx.send_blocking(res);
+            });
+            let res = rx
+                .recv()
+                .await
+                .map_err(|_| String::from("error setting session profile"))??;
+            Response::RoadbedProfile(res)
         }
     };
 

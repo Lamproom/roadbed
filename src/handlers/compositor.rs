@@ -194,10 +194,23 @@ impl CompositorHandler for State {
                     // The mapped pre-commit hook deals with dma-bufs on its own.
                     self.remove_default_dmabuf_pre_commit_hook(surface);
                     let hook = add_mapped_toplevel_pre_commit_hook(toplevel);
-                    let mapped = {
+                    let mut mapped = {
                         let config = self.niri.config.borrow();
                         Mapped::new(window, rules, hook, &config)
                     };
+                    let app_id = crate::utils::with_toplevel_role(mapped.toplevel(), |role| {
+                        role.app_id.clone().unwrap_or_default()
+                    });
+                    let mode = self
+                        .niri
+                        .roadbed
+                        .privacy
+                        .policy_for_window(mapped.id().get(), &app_id);
+                    if let Some(block_out) =
+                        crate::roadbed::RoadbedState::redaction_to_block_out(mode)
+                    {
+                        mapped.set_roadbed_block_out(Some(block_out));
+                    }
                     let window = mapped.window.clone();
 
                     let target = if let Some(p) = &parent {

@@ -133,3 +133,71 @@ pub struct RoadbedPrivacyStatus {
     /// Number of active screencasts reported to privacy tracking.
     pub active_screencasts: u32,
 }
+
+/// Per-output OLED care telemetry.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct RoadbedOledOutput {
+    /// Output name.
+    pub output_name: String,
+    /// Current horizontal integer micro-shift offset in pixels.
+    pub shift_x: i32,
+    /// Current vertical integer micro-shift offset in pixels.
+    pub shift_y: i32,
+    /// Whether this output is currently KMS solid-black blanked.
+    pub blanked: bool,
+    /// Accumulated static-zone dwell time in seconds.
+    pub static_dwell_secs: u64,
+    /// Peak dwell zone classification label.
+    pub peak_zone_label: String,
+}
+
+/// Active Wayland idle inhibitor attributed to a surface.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct RoadbedIdleInhibitor {
+    /// Client app id.
+    pub app_id: String,
+    /// Client window title.
+    pub title: String,
+    /// Client process id.
+    pub pid: i32,
+    /// Output name where the inhibiting surface resides, if known.
+    pub output_name: Option<String>,
+}
+
+/// PBP virtual span topology state and physical-mm override.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct RoadbedPbpState {
+    /// Active topology mode (`dual`, `span_32x9`, or `focus_center_rails`).
+    pub mode: String,
+    /// Primary physical output name.
+    pub primary_output: String,
+    /// Secondary physical output name.
+    pub secondary_output: String,
+    /// Overridden physical panel width in millimeters.
+    pub physical_width_mm: u32,
+    /// Overridden physical panel height in millimeters.
+    pub physical_height_mm: u32,
+}
+
+/// Project or Waybill-bound Track record.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct RoadbedTrack {
+    /// Stable track id.
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Waybill project slug.
+    pub project: String,
+    /// Repository directory path.
+    pub repo_path: String,
+    /// Bound workspace names or ids.
+    pub workspace_ids: Vec<String>,
+    /// Status lamp (`idle`, `active`, `warn`, `alarm`, `ok`).
+    pub lamp: String,
+    /// Whether this track is currently active.
+    pub active: bool,
+}

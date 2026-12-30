@@ -143,6 +143,31 @@ pub enum Request {
     RoadbedTrustStatus,
     /// Query capture-plane privacy redaction rules and screencast count.
     RoadbedPrivacyStatus,
+    /// Query per-output OLED dwell telemetry, micro-shift offsets, and blanking state.
+    RoadbedOledStatus,
+    /// Blank or unblank outputs with KMS solid black while preserving DisplayPort links.
+    RoadbedOledBlank {
+        /// Optional output name (`None` targets all outputs).
+        output: Option<String>,
+        /// True to blank, false to restore.
+        blanked: bool,
+    },
+    /// List active Wayland idle inhibitors attributed by client.
+    RoadbedIdleInhibitors,
+    /// Query current PBP virtual span topology and physical-mm override.
+    RoadbedPbpState,
+    /// Switch PBP virtual span topology (`dual`, `span_32x9`, or `focus_center_rails`).
+    RoadbedPbpSetMode {
+        /// Target topology mode name.
+        mode: String,
+    },
+    /// List registered project/Waybill Tracks.
+    RoadbedTracks,
+    /// Switch the active session profile (`desk`, `game`, or `safe`).
+    RoadbedProfile {
+        /// Target session profile name.
+        profile: String,
+    },
 }
 
 /// Reply from niri to client.
@@ -203,6 +228,16 @@ pub enum Response {
     RoadbedTrustStatus(roadbed::RoadbedTrustStatus),
     /// Capture-plane privacy redaction status.
     RoadbedPrivacyStatus(roadbed::RoadbedPrivacyStatus),
+    /// Per-output OLED care telemetry.
+    RoadbedOledStatus(Vec<roadbed::RoadbedOledOutput>),
+    /// Active Wayland idle inhibitors.
+    RoadbedIdleInhibitors(Vec<roadbed::RoadbedIdleInhibitor>),
+    /// PBP topology state.
+    RoadbedPbpState(roadbed::RoadbedPbpState),
+    /// Registered project Tracks.
+    RoadbedTracks(Vec<roadbed::RoadbedTrack>),
+    /// Active session profile after update.
+    RoadbedProfile(String),
 }
 
 /// Overview information.
