@@ -37,6 +37,73 @@ pub struct RoadbedSurfacePrivacy(pub Mutex<Option<RedactionMode>>);
 /// Cached compositor-drawn anti-spoof nonce badge for the active Trusted Attention surface.
 type TrustBadgeCache = Option<(String, NotNan<f64>, TextureBuffer<GlesTexture>)>;
 
+/// Tracks per-bit/per-group XKB state changes introduced by virtual keyboards sharing
+/// the seat's keymap, so Trust entry reverts only untouched virtual changes without
+/// clobbering physical modifiers or layouts.
+#[derive(Debug, Default)]
+pub struct VirtualModifierOverrides {
+    pub depressed_dirty: bool,
+    /// Bit index -> `(pre_virtual_bit, virtual_bit)`.
+    pub latched: HashMap<u32, (bool, bool)>,
+    /// Bit index -> `(pre_virtual_bit, virtual_bit)`.
+    pub locked: HashMap<u32, (bool, bool)>,
+    /// `(pre_virtual_group, virtual_group)`.
+    pub group: Option<(u32, u32)>,
+}
+
+impl VirtualModifierOverrides {
+    pub fn is_empty(&self) -> bool {
+        !self.depressed_dirty
+            && self.latched.is_empty()
+            && self.locked.is_empty()
+            && self.group.is_none()
+    }
+
+    pub fn record(
+        &mut self,
+        before_depressed: u32,
+        before_latched: u32,
+        before_locked: u32,
+        before_group: u32,
+        mods_depressed: u32,
+        mods_latched: u32,
+        mods_locked: u32,
+        group: u32,
+    ) {
+        if mods_depressed != before_depressed {
+            self.depressed_dirty = true;
+        }
+        Self::record_bits(&mut self.latched, before_latched, mods_latched);
+        Self::record_bits(&mut self.locked, before_locked, mods_locked);
+        if group != before_group {
+            let orig = self.group.map(|(o, _)| o).unwrap_or(before_group);
+            if group == orig {
+                self.group = None;
+            } else {
+                self.group = Some((orig, group));
+            }
+        }
+    }
+
+    fn record_bits(map: &mut HashMap<u32, (bool, bool)>, before: u32, after: u32) {
+        let diff = before ^ after;
+        for bit in 0..32u32 {
+            if (diff & (1u32 << bit)) != 0 {
+                let orig = map
+                    .get(&bit)
+                    .map(|(o, _)| *o)
+                    .unwrap_or(((before >> bit) & 1) != 0);
+                let virt = ((after >> bit) & 1) != 0;
+                if virt == orig {
+                    map.remove(&bit);
+                } else {
+                    map.insert(bit, (orig, virt));
+                }
+            }
+        }
+    }
+}
+
 /// Live compositor state owned by `Niri` for Roadbed extensions.
 pub struct RoadbedState {
     /// Exclusive lock + inode-checked guard for the `0600` privileged shell Wayland socket.
@@ -74,10 +141,10 @@ pub struct RoadbedState {
     /// Auxiliary keyboard sources seen from `zwp_virtual_keyboard_v1`, released on Trust entry.
     pub virtual_keyboard_sources:
         std::collections::HashSet<smithay::input::keyboard::KeyboardSource>,
-    /// True once a virtual keyboard has mutated seat modifiers or layout group.
-    pub virtual_modifiers_dirty: bool,
-    /// Active layout group saved before the first virtual keyboard modifier event.
-    pub pre_virtual_layout_group: Option<u32>,
+    /// Per-bit/per-group XKB changes introduced by virtual keyboards sharing the seat keymap.
+    pub virtual_mods: VirtualModifierOverrides,
+    /// Keycodes currently held via `forward_input_method_key`, released on Trust entry.
+    pub ime_forwarded_keys: std::collections::HashSet<smithay::backend::input::Keycode>,
     /// Allows in-process unit tests that bypass `zlr_attention_surface_v1` to keep
     /// synthetic sessions alive across the 16 ms prune timer.
     #[cfg(test)]
@@ -140,8 +207,8 @@ impl RoadbedState {
             next_attention_id: 1,
             trust_output: None,
             virtual_keyboard_sources: std::collections::HashSet::new(),
-            virtual_modifiers_dirty: false,
-            pre_virtual_layout_group: None,
+            virtual_mods: VirtualModifierOverrides::default(),
+            ime_forwarded_keys: std::collections::HashSet::new(),
             #[cfg(test)]
             skip_missing_trust_handle: false,
         }

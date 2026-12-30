@@ -2439,6 +2439,10 @@ impl State {
         }
         self.restore_configured_keymap();
         self.niri.key_repeat.stop();
+        #[cfg(feature = "dbus")]
+        if let Some(manager) = &self.niri.a11y_manager {
+            manager.keyboard_monitor.clear_suppressed_keys();
+        }
         let keyboard = self.niri.seat.get_keyboard().unwrap();
         let sources: Vec<_> = self
             .niri
@@ -2450,17 +2454,79 @@ impl State {
         for source in sources {
             keyboard.release_source(self, source);
         }
-        if self.niri.roadbed.virtual_modifiers_dirty {
-            let group = self
-                .niri
-                .roadbed
-                .pre_virtual_layout_group
-                .take()
-                .unwrap_or(0);
-            self.niri.roadbed.virtual_modifiers_dirty = false;
-            keyboard.with_xkb_state(self, |mut context| {
-                context.set_modifier_mask(0, 0, 0, group);
-            });
+        let pressed = keyboard.pressed_keys();
+        // Drop stale bind suppression entries for keys that were only held by virtual keyboards.
+        self.niri.suppressed_keys.retain(|k| pressed.contains(k));
+        self.niri
+            .pending_release_binds
+            .retain(|k, _| pressed.contains(k));
+        // Release IME-forwarded keys that bypassed key_sources and are not physically held.
+        let ime_keys: Vec<_> = self.niri.roadbed.ime_forwarded_keys.drain().collect();
+        for keycode in ime_keys {
+            if !pressed.contains(&keycode) {
+                keyboard.input_forward_bypassing_grab(
+                    self,
+                    keycode,
+                    smithay::backend::input::KeyState::Released,
+                    SERIAL_COUNTER.next_serial(),
+                    InputTime::now(),
+                    true,
+                );
+            }
+        }
+        if !self.niri.roadbed.virtual_mods.is_empty() {
+            let overrides = std::mem::take(&mut self.niri.roadbed.virtual_mods);
+            let cur = keyboard.modifier_state().serialized;
+            let cur_group =
+                keyboard.with_xkb_state(self, |ctx| ctx.xkb().lock().unwrap().active_layout().0);
+
+            let new_depressed = if overrides.depressed_dirty {
+                keyboard.with_xkb_state(self, |ctx| {
+                    let xkb = ctx.xkb().lock().unwrap();
+                    // SAFETY: `probe` is dropped before `xkb` is unlocked, so the
+                    // keymap ref-count does not outlive `Xkb`.
+                    let keymap = unsafe { xkb.keymap() };
+                    let mut probe = smithay::input::keyboard::xkb::State::new(keymap);
+                    for &key in &pressed {
+                        probe.update_key(key, smithay::input::keyboard::xkb::KeyDirection::Down);
+                    }
+                    probe.serialize_mods(smithay::input::keyboard::xkb::STATE_MODS_DEPRESSED)
+                })
+            } else {
+                cur.depressed
+            };
+
+            let apply_bits = |cur_mask: u32, map: &HashMap<u32, (bool, bool)>| -> u32 {
+                let mut out = cur_mask;
+                for (&bit, &(orig, virt)) in map {
+                    let cur_bit = ((cur_mask >> bit) & 1) != 0;
+                    if cur_bit == virt {
+                        if orig {
+                            out |= 1u32 << bit;
+                        } else {
+                            out &= !(1u32 << bit);
+                        }
+                    }
+                }
+                out
+            };
+            let new_latched = apply_bits(cur.latched, &overrides.latched);
+            let new_locked = apply_bits(cur.locked, &overrides.locked);
+            let new_group = match overrides.group {
+                Some((orig, virt)) if cur_group == virt => orig,
+                _ => cur_group,
+            };
+
+            if (new_depressed, new_latched, new_locked, new_group)
+                != (cur.depressed, cur.latched, cur.locked, cur_group)
+            {
+                keyboard.with_xkb_state(self, |mut ctx| {
+                    ctx.set_modifier_mask(new_depressed, new_latched, new_locked, new_group);
+                });
+                if new_locked != cur.locked {
+                    self.update_keyboard_leds(keyboard.led_state());
+                }
+            }
         }
         self.niri.roadbed.trust_output = self.niri.layout.active_output().cloned();
         self.niri.roadbed_sync_privacy_all();

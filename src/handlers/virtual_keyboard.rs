@@ -43,6 +43,12 @@ impl VirtualKeyboardHandler for State {
                     .insert(device.source());
                 let is_ime = self.is_input_method_virtual_keyboard(&device);
                 let is_release = event.state() == smithay::backend::input::KeyState::Released;
+                if is_release {
+                    self.niri
+                        .roadbed
+                        .ime_forwarded_keys
+                        .remove(&event.key_code());
+                }
                 if !is_release && self.niri.roadbed_check_synthetic_input("virtual-keyboard") {
                     return;
                 }
@@ -83,23 +89,27 @@ impl VirtualKeyboardHandler for State {
                     .roadbed
                     .virtual_keyboard_sources
                     .insert(device.source());
-                if !self.niri.roadbed.virtual_modifiers_dirty {
-                    let current_group = self
-                        .niri
-                        .seat
-                        .get_keyboard()
-                        .unwrap()
-                        .with_xkb_state(self, |context| {
-                            context.xkb().lock().unwrap().active_layout().0
-                        });
-                    self.niri.roadbed.pre_virtual_layout_group = Some(current_group);
-                    self.niri.roadbed.virtual_modifiers_dirty = true;
-                }
                 if !self.niri.roadbed.trust.is_active() {
                     self.activate_virtual_keyboard_keymap(&device);
                 }
 
                 let keyboard = self.niri.seat.get_keyboard().unwrap();
+                if self.niri.virtual_keyboard_keymap.is_none() {
+                    let before_mods = keyboard.modifier_state().serialized;
+                    let before_group = keyboard.with_xkb_state(self, |context| {
+                        context.xkb().lock().unwrap().active_layout().0
+                    });
+                    self.niri.roadbed.virtual_mods.record(
+                        before_mods.depressed,
+                        before_mods.latched,
+                        before_mods.locked,
+                        before_group,
+                        mods_depressed,
+                        mods_latched,
+                        mods_locked,
+                        group,
+                    );
+                }
                 keyboard.with_xkb_state(self, |mut context| {
                     context.set_modifier_mask(mods_depressed, mods_latched, mods_locked, group);
                 });
@@ -188,6 +198,20 @@ impl State {
     ///
     /// Note that sway also special-cases this in the same way.
     pub fn forward_input_method_key(&mut self, event: &VirtualKeyboardKeyEvent) {
+        match event.state() {
+            smithay::backend::input::KeyState::Pressed => {
+                self.niri
+                    .roadbed
+                    .ime_forwarded_keys
+                    .insert(event.key_code());
+            }
+            smithay::backend::input::KeyState::Released => {
+                self.niri
+                    .roadbed
+                    .ime_forwarded_keys
+                    .remove(&event.key_code());
+            }
+        }
         let serial = SERIAL_COUNTER.next_serial();
 
         // The modifiers associated with the physical key went to the input method

@@ -250,6 +250,10 @@ impl KeyboardMonitor {
 }
 
 impl KeyboardMonitor {
+    /// Clears suppressed modifier keys when Trusted Attention pauses monitoring.
+    pub fn clear_suppressed_keys(&self) {
+        self.data.lock().unwrap().suppressed_keys.clear();
+    }
     pub fn process_key(
         &self,
         repeat_delay: Duration,
