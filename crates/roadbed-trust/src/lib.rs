@@ -304,9 +304,9 @@ mod tests {
             vec![target.display().to_string()],
             String::from("#2e3440cc"),
         );
-        engine.set_require_root_owned_for_tests(true);
+        engine.set_require_root_owned_for_tests(false);
 
-        // Simulate unshare -rm bind-mount over an allowlisted path: path and root mode match,
+        // Simulate unshare -rm bind-mount over an allowlisted path: path matches,
         // but (dev, ino) differs from the host file.
         let spoofed = ExeIdentity {
             path: target.clone(),
@@ -320,6 +320,9 @@ mod tests {
             engine.begin_session(3, Some(&spoofed), "bind-spoof".into()),
             Err(TrustError::UnauthorizedClient(_))
         ));
+        assert!(engine
+            .begin_session(4, Some(&real_id), "real".into())
+            .is_ok());
 
         let _ = fs::remove_file(&target);
     }
