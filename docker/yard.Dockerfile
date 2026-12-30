@@ -49,7 +49,7 @@ RUN set -eux; \
     git fetch -q --depth 1 https://gitlab.freedesktop.org/emersion/libdisplay-info.git refs/tags/0.4.0; \
     git checkout -q FETCH_HEAD; \
     test "$(git rev-parse HEAD)" = "c67a3e9bedb05ab61c7443704a1a107e76254595"; \
-    meson setup build --prefix=/usr/local --buildtype=release -Dtests=disabled; \
+    meson setup build --prefix=/usr/local --buildtype=release; \
     ninja -C build; \
     ninja -C build install; \
     ldconfig; \
