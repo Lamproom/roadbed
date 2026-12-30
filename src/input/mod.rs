@@ -831,6 +831,20 @@ impl State {
                 res
             },
         ) else {
+            if source == KeyboardSource::MAIN {
+                if let Some(group) = pre_group {
+                    self.niri
+                        .roadbed
+                        .physical_key_groups
+                        .entry(event.key_code())
+                        .or_insert(group);
+                } else if !pressed {
+                    self.niri
+                        .roadbed
+                        .physical_key_groups
+                        .remove(&event.key_code());
+                }
+            }
             return;
         };
 
@@ -839,8 +853,7 @@ impl State {
                 self.niri
                     .roadbed
                     .physical_key_groups
-                    .entry(event.key_code())
-                    .or_insert(group);
+                    .insert(event.key_code(), group);
             } else if !pressed {
                 self.niri
                     .roadbed

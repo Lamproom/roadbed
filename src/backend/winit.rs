@@ -161,6 +161,7 @@ impl Winit {
                     if let Some(keyboard) = state.niri.seat.get_keyboard() {
                         keyboard.release_source(state, KeyboardSource::MAIN);
                     }
+                    state.niri.roadbed.physical_key_groups.clear();
                 }
                 WinitEvent::Focus(true) => (),
                 WinitEvent::Redraw => {

@@ -141,10 +141,39 @@ impl VirtualKeyboardHandler for State {
                 });
             }
             InputEvent::DeviceRemoved { device } => {
+                let source = device.source();
+                let keyboard = self.niri.seat.get_keyboard().unwrap();
+                let pressed_before = keyboard.pressed_keys().len();
+                keyboard.release_source(self, source);
+                let pressed = keyboard.pressed_keys();
+                if pressed.len() < pressed_before {
+                    self.niri.key_repeat.stop();
+                }
+                self.niri.suppressed_keys.retain(|k| pressed.contains(k));
                 self.niri
+                    .pending_release_binds
+                    .retain(|k, _| pressed.contains(k));
+                let orphaned_ime_keys: Vec<_> = self
+                    .niri
                     .roadbed
-                    .virtual_keyboard_sources
-                    .remove(&device.source());
+                    .ime_forwarded_keys
+                    .iter()
+                    .filter_map(|(&k, &s)| (s == source).then_some(k))
+                    .collect();
+                for keycode in orphaned_ime_keys {
+                    self.niri.roadbed.ime_forwarded_keys.remove(&keycode);
+                    if !self.niri.roadbed.trust.is_active() && !pressed.contains(&keycode) {
+                        keyboard.input_forward_bypassing_grab(
+                            self,
+                            keycode,
+                            smithay::backend::input::KeyState::Released,
+                            SERIAL_COUNTER.next_serial(),
+                            smithay::backend::input::InputTime::now(),
+                            true,
+                        );
+                    }
+                }
+                self.niri.roadbed.virtual_keyboard_sources.remove(&source);
                 // Restore the original keymap if this device is active. This is
                 // checked based on the device rather than on the keymap, since
                 // the client may have replaced its keymap after we activated it
@@ -212,32 +241,37 @@ impl State {
     ///
     /// Note that sway also special-cases this in the same way.
     pub fn forward_input_method_key(&mut self, event: &VirtualKeyboardKeyEvent) {
+        let code = event.key_code();
+        let source = event.device().source();
+        let keyboard = self.niri.seat.get_keyboard().unwrap();
         match event.state() {
             smithay::backend::input::KeyState::Pressed => {
-                self.niri
-                    .roadbed
-                    .ime_forwarded_keys
-                    .insert(event.key_code(), event.device().source());
+                self.niri.roadbed.ime_forwarded_keys.insert(code, source);
             }
             smithay::backend::input::KeyState::Released => {
-                if self.niri.roadbed.ime_forwarded_keys.get(&event.key_code())
-                    == Some(&event.device().source())
-                {
-                    self.niri
-                        .roadbed
-                        .ime_forwarded_keys
-                        .remove(&event.key_code());
+                if self.niri.roadbed.ime_forwarded_keys.get(&code) == Some(&source) {
+                    self.niri.roadbed.ime_forwarded_keys.remove(&code);
                 }
+                keyboard.input_intercept(
+                    source,
+                    self,
+                    code,
+                    smithay::backend::input::KeyState::Released,
+                    |this, _, _| {
+                        this.niri.key_repeat.stop();
+                        this.niri.suppressed_keys.remove(&code);
+                        this.niri.pending_release_binds.remove(&code);
+                    },
+                );
             }
         }
         let serial = SERIAL_COUNTER.next_serial();
 
         // The modifiers associated with the physical key went to the input method
         // rather than to the surface, so always send the current ones.
-        let keyboard = self.niri.seat.get_keyboard().unwrap();
         keyboard.input_forward_bypassing_grab(
             self,
-            event.key_code(),
+            code,
             event.state(),
             serial,
             event.time(),
