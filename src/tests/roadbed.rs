@@ -492,7 +492,20 @@ fn trusted_attention_blocks_background_clicks_pins_output_and_paces_bare_surface
 
 #[test]
 fn trusted_attention_dismisses_popup_grab_and_preserves_focus_on_click_and_repeat() {
-    let mut f = Fixture::new();
+    let cfg = Config::parse(
+        Path::new("test.kdl"),
+        r#"
+input {
+    keyboard {
+        repeat-delay 15
+        repeat-rate 100
+    }
+}
+"#,
+    )
+    .config
+    .unwrap();
+    let mut f = Fixture::with_config(cfg);
     f.add_output(1, (1920, 1080));
     let id_a = f.add_client();
     let surface_a = map_window(&mut f, id_a, Some("attacker"));
@@ -576,6 +589,7 @@ fn trusted_attention_dismisses_popup_grab_and_preserves_focus_on_click_and_repea
             state: ButtonState::Released,
         },
     });
+    // Hold physical key 38 past repeat-delay so the v10 repeat bypass path fires (R3-1 / R4-5).
     state.process_input_event(InputEvent::<TestInputBackend>::Keyboard {
         event: TestKeyboardKeyEvent {
             time: InputTime::from_micros(70),
@@ -584,9 +598,20 @@ fn trusted_attention_dismisses_popup_grab_and_preserves_focus_on_click_and_repea
             count: 1,
         },
     });
+    assert!(
+        f.niri().key_repeat.is_repeating(),
+        "key_repeat not armed; repeat_info={:?}",
+        f.niri().seat.get_keyboard().unwrap().repeat_info()
+    );
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(6));
+        f.state.server.dispatch();
+        f.dispatch();
+    }
+    let state = f.niri_state();
     state.process_input_event(InputEvent::<TestInputBackend>::Keyboard {
         event: TestKeyboardKeyEvent {
-            time: InputTime::from_micros(80),
+            time: InputTime::from_micros(130_000),
             code: Keycode::new(38),
             state: KeyState::Released,
             count: 2,
@@ -606,17 +631,28 @@ fn trusted_attention_dismisses_popup_grab_and_preserves_focus_on_click_and_repea
             .count(),
         0
     );
-    assert!(f
+    let b_events: Vec<_> = f
         .client(id_b)
         .state
         .recent_keyboard_events(&surface_b)
-        .any(|e| matches!(
+        .collect();
+    assert!(b_events.iter().any(|e| matches!(
+        e,
+        KeyboardEvent::Key {
+            key: 30,
+            state: wl_keyboard::KeyState::Pressed
+        }
+    )));
+    assert!(
+        b_events.iter().any(|e| matches!(
             e,
             KeyboardEvent::Key {
                 key: 30,
-                state: wl_keyboard::KeyState::Pressed
+                state: wl_keyboard::KeyState::Repeated
             }
-        )));
+        )),
+        "expected v10 Repeated key event on Trust surface, got {b_events:?}"
+    );
 }
 
 #[test]
@@ -784,6 +820,408 @@ input {
 }
 
 #[test]
+fn trusted_attention_clears_stale_suppressed_keys_from_virtual_bind() {
+    let cfg = Config::parse(
+        Path::new("test.kdl"),
+        r#"
+binds {
+    Super+Return { focus-column-left; }
+}
+"#,
+    )
+    .config
+    .unwrap();
+    let mut f = Fixture::with_config(cfg);
+    f.add_output(1, (1920, 1080));
+    let id_a = f.add_client();
+    let surface_a = map_window(&mut f, id_a, Some("trust-ui"));
+    let trust_wl = f
+        .niri()
+        .layout
+        .windows()
+        .next()
+        .unwrap()
+        .1
+        .toplevel()
+        .wl_surface()
+        .clone();
+
+    let id_b = f.add_client();
+    let vk = f.client(id_b).state.virtual_keyboard();
+    let devnull = std::fs::File::open("/dev/null").unwrap();
+    use std::os::fd::AsFd as _;
+    vk.keymap(
+        wl_keyboard::KeymapFormat::NoKeymap as u32,
+        devnull.as_fd(),
+        0,
+    );
+    // Hold Super_L (125) + Return (28) via virtual keyboard so Return enters suppressed_keys.
+    vk.key(1, 125, wl_keyboard::KeyState::Pressed as u32);
+    vk.key(2, 28, wl_keyboard::KeyState::Pressed as u32);
+    f.roundtrip(id_b);
+    assert!(f.niri().suppressed_keys.contains(&Keycode::new(36)));
+
+    let exe = std::env::current_exe().unwrap();
+    let exe_id = ExeIdentity::from_path(&exe).unwrap();
+    f.niri()
+        .roadbed
+        .trust
+        .set_allow_bins(vec![exe.display().to_string()]);
+    f.niri()
+        .roadbed
+        .trust
+        .set_require_root_owned_for_tests(false);
+    let session = f
+        .niri()
+        .roadbed
+        .trust
+        .begin_session(94, Some(&exe_id), "sudo".into())
+        .unwrap();
+    f.niri()
+        .roadbed
+        .attention_wl_surfaces
+        .insert(session.surface_id, trust_wl);
+    f.niri().roadbed.skip_missing_trust_handle = true;
+    f.niri_state().enter_roadbed_trust_grab();
+    f.roundtrip(id_a);
+    let _ = f
+        .client(id_a)
+        .state
+        .recent_keyboard_events(&surface_a)
+        .count();
+
+    assert!(!f.niri().suppressed_keys.contains(&Keycode::new(36)));
+
+    // Tap physical Return: Trust must receive BOTH Pressed and Released (R4-1).
+    let state = f.niri_state();
+    state.process_input_event(InputEvent::<TestInputBackend>::Keyboard {
+        event: TestKeyboardKeyEvent {
+            time: InputTime::from_micros(300),
+            code: Keycode::new(36),
+            state: KeyState::Pressed,
+            count: 1,
+        },
+    });
+    state.process_input_event(InputEvent::<TestInputBackend>::Keyboard {
+        event: TestKeyboardKeyEvent {
+            time: InputTime::from_micros(310),
+            code: Keycode::new(36),
+            state: KeyState::Released,
+            count: 2,
+        },
+    });
+    f.roundtrip(id_a);
+    let events: Vec<_> = f
+        .client(id_a)
+        .state
+        .recent_keyboard_events(&surface_a)
+        .collect();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        KeyboardEvent::Key {
+            key: 28,
+            state: wl_keyboard::KeyState::Pressed
+        }
+    )));
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            KeyboardEvent::Key {
+                key: 28,
+                state: wl_keyboard::KeyState::Released
+            }
+        )),
+        "physical Return release was swallowed after virtual bind suppression: {events:?}"
+    );
+}
+
+#[test]
+fn trusted_attention_preserves_physical_modifiers_and_layout_after_virtual_keyboard() {
+    let cfg = Config::parse(
+        Path::new("test.kdl"),
+        r#"
+input {
+    keyboard {
+        xkb {
+            layout "us,de"
+        }
+    }
+}
+"#,
+    )
+    .config
+    .unwrap();
+    let mut f = Fixture::with_config(cfg);
+    f.add_output(1, (1920, 1080));
+    let id_a = f.add_client();
+    let _surface_a = map_window(&mut f, id_a, Some("trust-ui"));
+    let trust_wl = f
+        .niri()
+        .layout
+        .windows()
+        .next()
+        .unwrap()
+        .1
+        .toplevel()
+        .wl_surface()
+        .clone();
+
+    // Part A: virtual keyboard sends (0,0,0,0) and is destroyed; user then sets layout 1,
+    // Caps Lock, Num Lock, and holds physical Shift_L (evdev 42 / Keycode 50).
+    let id_b = f.add_client();
+    let vk = f.client(id_b).state.virtual_keyboard();
+    let devnull = std::fs::File::open("/dev/null").unwrap();
+    use std::os::fd::AsFd as _;
+    vk.keymap(
+        wl_keyboard::KeymapFormat::NoKeymap as u32,
+        devnull.as_fd(),
+        0,
+    );
+    vk.modifiers(0, 0, 0, 0);
+    f.roundtrip(id_b);
+    vk.destroy();
+    f.roundtrip(id_b);
+
+    let state = f.niri_state();
+    let kb = state.niri.seat.get_keyboard().unwrap();
+    let mut mods = kb.modifier_state();
+    mods.caps_lock = true;
+    mods.num_lock = true;
+    kb.set_modifier_state(mods);
+    kb.with_xkb_state(state, |mut ctx| {
+        ctx.set_layout(smithay::input::keyboard::Layout(1));
+    });
+    state.process_input_event(InputEvent::<TestInputBackend>::Keyboard {
+        event: TestKeyboardKeyEvent {
+            time: InputTime::from_micros(100),
+            code: Keycode::new(50),
+            state: KeyState::Pressed,
+            count: 1,
+        },
+    });
+
+    let exe = std::env::current_exe().unwrap();
+    let exe_id = ExeIdentity::from_path(&exe).unwrap();
+    f.niri()
+        .roadbed
+        .trust
+        .set_allow_bins(vec![exe.display().to_string()]);
+    f.niri()
+        .roadbed
+        .trust
+        .set_require_root_owned_for_tests(false);
+    let session = f
+        .niri()
+        .roadbed
+        .trust
+        .begin_session(95, Some(&exe_id), "sudo".into())
+        .unwrap();
+    f.niri()
+        .roadbed
+        .attention_wl_surfaces
+        .insert(session.surface_id, trust_wl.clone());
+    f.niri().roadbed.skip_missing_trust_handle = true;
+    f.niri_state().enter_roadbed_trust_grab();
+
+    let state = f.niri_state();
+    let kb = state.niri.seat.get_keyboard().unwrap();
+    let layout = kb.with_xkb_state(state, |ctx| ctx.xkb().lock().unwrap().active_layout().0);
+    let after_a = kb.modifier_state();
+    assert_eq!(
+        layout, 1,
+        "layout wiped after destroyed (0,0,0,0) virtual kbd"
+    );
+    assert!(after_a.caps_lock);
+    assert!(after_a.num_lock);
+    assert!(after_a.shift);
+
+    // Part B: end Trust; active virtual keyboard injects Ctrl (depressed=4), latched=1, group=0.
+    assert!(f.niri().roadbed.trust.end_session(95));
+    f.niri().roadbed.clear_trust_badge();
+    let vk2 = f.client(id_b).state.virtual_keyboard();
+    f.client(id_b).state.virtual_keyboard = None;
+    let vk2 = {
+        let c = f.client(id_b);
+        let mgr = c.state.virtual_keyboard_manager.as_ref().unwrap();
+        let seat = c.state.seats.keys().next().unwrap();
+        let new_vk = mgr.create_virtual_keyboard(seat, &c.qh, ());
+        drop(vk2);
+        new_vk
+    };
+    vk2.keymap(
+        wl_keyboard::KeymapFormat::NoKeymap as u32,
+        devnull.as_fd(),
+        0,
+    );
+    vk2.modifiers(4, 1, 0, 0);
+    f.roundtrip(id_b);
+
+    let session2 = f
+        .niri()
+        .roadbed
+        .trust
+        .begin_session(96, Some(&exe_id), "sudo".into())
+        .unwrap();
+    f.niri()
+        .roadbed
+        .attention_wl_surfaces
+        .insert(session2.surface_id, trust_wl.clone());
+    f.niri_state().enter_roadbed_trust_grab();
+
+    let state = f.niri_state();
+    let kb = state.niri.seat.get_keyboard().unwrap();
+    let layout_b = kb.with_xkb_state(state, |ctx| ctx.xkb().lock().unwrap().active_layout().0);
+    let after_b = kb.modifier_state();
+    assert_eq!(layout_b, 1, "group should revert to user layout 1");
+    assert!(after_b.shift, "physical Shift_L must remain depressed");
+    assert!(!after_b.ctrl, "virtual Ctrl must be cleared");
+    assert_eq!(after_b.serialized.latched, 0, "virtual latched must revert");
+    assert!(after_b.caps_lock);
+    assert!(after_b.num_lock);
+
+    // Part C: custom-keymap virtual keyboard (wtype style) must not clobber user state after disconnect.
+    assert!(f.niri().roadbed.trust.end_session(96));
+    f.niri().roadbed.clear_trust_badge();
+    let keymap_str = {
+        let state = f.niri_state();
+        let kb = state.niri.seat.get_keyboard().unwrap();
+        let mut s = kb.with_xkb_state(state, |ctx| ctx.xkb().lock().unwrap().keymap_as_string());
+        // Add a trailing comment so the KeymapFile id differs from the configured keymap.
+        s.push_str("\n// custom wtype keymap\n");
+        s
+    };
+    let mut km_file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(std::env::temp_dir().join(format!("roadbed-custom-km-{}", std::process::id())))
+        .unwrap();
+    use std::io::Write as _;
+    km_file.write_all(keymap_str.as_bytes()).unwrap();
+    km_file.write_all(&[0]).unwrap();
+    let km_len = (keymap_str.len() + 1) as u32;
+    let vk3 = {
+        let c = f.client(id_b);
+        let mgr = c.state.virtual_keyboard_manager.as_ref().unwrap();
+        let seat = c.state.seats.keys().next().unwrap();
+        mgr.create_virtual_keyboard(seat, &c.qh, ())
+    };
+    vk3.keymap(
+        wl_keyboard::KeymapFormat::XkbV1 as u32,
+        km_file.as_fd(),
+        km_len,
+    );
+    vk3.modifiers(0, 0, 0, 0);
+    f.roundtrip(id_b);
+    vk3.destroy();
+    f.roundtrip(id_b);
+
+    let session3 = f
+        .niri()
+        .roadbed
+        .trust
+        .begin_session(97, Some(&exe_id), "sudo".into())
+        .unwrap();
+    f.niri()
+        .roadbed
+        .attention_wl_surfaces
+        .insert(session3.surface_id, trust_wl);
+    f.niri_state().enter_roadbed_trust_grab();
+    let state = f.niri_state();
+    let kb = state.niri.seat.get_keyboard().unwrap();
+    let layout_c = kb.with_xkb_state(state, |ctx| ctx.xkb().lock().unwrap().active_layout().0);
+    assert_eq!(layout_c, 1);
+    assert!(kb.modifier_state().num_lock);
+    let _ = std::fs::remove_file(
+        std::env::temp_dir().join(format!("roadbed-custom-km-{}", std::process::id())),
+    );
+}
+
+#[test]
+fn trusted_attention_releases_ime_forwarded_held_keys_on_entry() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let id_a = f.add_client();
+    let surface_a = map_window(&mut f, id_a, Some("trust-ui"));
+    let trust_wl = f
+        .niri()
+        .layout
+        .windows()
+        .next()
+        .unwrap()
+        .1
+        .toplevel()
+        .wl_surface()
+        .clone();
+
+    let id_b = f.add_client();
+    let _grab = f.client(id_b).state.grab_input_method_keyboard();
+    let vk = f.client(id_b).state.virtual_keyboard();
+    let devnull = std::fs::File::open("/dev/null").unwrap();
+    use std::os::fd::AsFd as _;
+    vk.keymap(
+        wl_keyboard::KeymapFormat::NoKeymap as u32,
+        devnull.as_fd(),
+        0,
+    );
+    // Hold Enter (evdev 28) via the IME forwarded path before Trust starts (R4-3).
+    vk.key(1, 28, wl_keyboard::KeyState::Pressed as u32);
+    f.roundtrip(id_b);
+
+    let exe = std::env::current_exe().unwrap();
+    let exe_id = ExeIdentity::from_path(&exe).unwrap();
+    f.niri()
+        .roadbed
+        .trust
+        .set_allow_bins(vec![exe.display().to_string()]);
+    f.niri()
+        .roadbed
+        .trust
+        .set_require_root_owned_for_tests(false);
+    let session = f
+        .niri()
+        .roadbed
+        .trust
+        .begin_session(98, Some(&exe_id), "sudo".into())
+        .unwrap();
+    f.niri()
+        .roadbed
+        .attention_wl_surfaces
+        .insert(session.surface_id, trust_wl);
+    f.niri().roadbed.skip_missing_trust_handle = true;
+    f.niri_state().enter_roadbed_trust_grab();
+    f.roundtrip(id_a);
+
+    assert!(
+        f.client(id_a)
+            .state
+            .recent_keyboard_events(&surface_a)
+            .all(|e| match e {
+                KeyboardEvent::Enter { keys } => keys.is_empty(),
+                _ => true,
+            }),
+        "IME-forwarded held key leaked into Trust Enter event"
+    );
+
+    // IME releases during Trust, then Trust ends: key 28 must not remain stuck.
+    vk.key(2, 28, wl_keyboard::KeyState::Released as u32);
+    f.roundtrip(id_b);
+    assert!(f.niri().roadbed.trust.end_session(98));
+    f.niri().roadbed.clear_trust_badge();
+    f.niri_state().update_keyboard_focus();
+    f.roundtrip(id_a);
+    assert!(f
+        .client(id_a)
+        .state
+        .recent_keyboard_events(&surface_a)
+        .all(|e| match e {
+            KeyboardEvent::Enter { keys } => !keys.contains(&28),
+            _ => true,
+        }));
+}
+
+#[test]
 fn siding_registers_paces_blocks_steal_and_unregisters_on_unmap() {
     let cfg = Config::parse(
         Path::new("test.kdl"),
@@ -865,6 +1303,51 @@ window-rule {
         f.niri().roadbed.siding.check_focus_request(wid, false),
         roadbed_siding::FocusDecision::Allow
     );
+}
+
+#[test]
+fn siding_promote_works_across_outputs() {
+    let cfg = Config::parse(
+        Path::new("test.kdl"),
+        r#"
+workspace "1" {
+    open-on-output "headless-1"
+}
+workspace "10" {
+    open-on-output "headless-2"
+}
+window-rule {
+    match app-id="godot"
+    open-on-workspace "10"
+}
+"#,
+    )
+    .config
+    .unwrap();
+    let mut f = Fixture::with_config(cfg);
+    f.add_output(1, (1920, 1080));
+    f.add_output(2, (1920, 1080));
+    let out1 = f.niri_output(1);
+    let id = f.add_client();
+
+    let _godot = map_window(&mut f, id, Some("godot"));
+    f.niri_focus_output(1);
+    let wid = f.niri().roadbed.siding.windows()[0].window_id;
+
+    assert!(f.niri().promote_roadbed_siding_window(wid));
+    f.niri().reconcile_roadbed_siding();
+    assert!(f.niri().roadbed.siding.windows().is_empty());
+    let godot_out = f
+        .niri()
+        .find_window_by_id(crate::window::mapped::MappedId::specific(wid))
+        .and_then(|win| {
+            let tl = win.toplevel()?;
+            f.niri()
+                .layout
+                .find_window_and_output(tl.wl_surface())
+                .and_then(|(_, o)| o.cloned())
+        });
+    assert_eq!(godot_out, Some(out1));
 }
 
 #[test]
