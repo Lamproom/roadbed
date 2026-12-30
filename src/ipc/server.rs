@@ -475,7 +475,7 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
                     siding_workspace: state.niri.roadbed.siding.workspace_name.clone(),
                     active_profile: state.niri.roadbed.active_profile.clone(),
                     active_drawer: state.niri.roadbed.drawers.active_drawer().map(str::to_owned),
-                    trust_active: false,
+                    trust_active: state.niri.roadbed.trust.is_active(),
                     blocked_focus_steals: state.niri.roadbed.siding.blocked_steals(),
                 };
                 let _ = tx.send_blocking(info);
@@ -559,6 +559,80 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
                 .await
                 .map_err(|_| String::from("error reading drawer status"))?;
             Response::RoadbedDrawerStatus(status)
+        }
+        Request::RoadbedWindowRects => {
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                let rects = state
+                    .niri
+                    .roadbed_window_rects()
+                    .into_iter()
+                    .map(|r| niri_ipc::roadbed::RoadbedWindowRect {
+                        window_id: r.window_id,
+                        app_id: r.app_id,
+                        title: r.title,
+                        output: r.output,
+                        x: r.x,
+                        y: r.y,
+                        width: r.width,
+                        height: r.height,
+                        floating: r.floating,
+                        redaction: match r.redaction {
+                            roadbed_trust::RedactionMode::None => String::from("none"),
+                            roadbed_trust::RedactionMode::SolidNord => String::from("solid_nord"),
+                            roadbed_trust::RedactionMode::HeavyBlur => String::from("heavy_blur"),
+                            roadbed_trust::RedactionMode::Omit => String::from("omit"),
+                        },
+                    })
+                    .collect();
+                let _ = tx.send_blocking(rects);
+            });
+            let rects = rx
+                .recv()
+                .await
+                .map_err(|_| String::from("error reading window rects"))?;
+            Response::RoadbedWindowRects(rects)
+        }
+        Request::RoadbedTrustStatus => {
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                let active = state.niri.roadbed.trust.active_session();
+                let status = niri_ipc::roadbed::RoadbedTrustStatus {
+                    active: active.is_some(),
+                    client_bin: active.map(|s| s.client_bin.clone()),
+                    reason: active.map(|s| s.reason.clone()),
+                    nonce: active.map(|s| s.nonce.clone()),
+                    blocked_synthetic_inputs: state.niri.roadbed.trust.blocked_synthetic_inputs(),
+                };
+                let _ = tx.send_blocking(status);
+            });
+            let status = rx
+                .recv()
+                .await
+                .map_err(|_| String::from("error reading trust status"))?;
+            Response::RoadbedTrustStatus(status)
+        }
+        Request::RoadbedPrivacyStatus => {
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                let status = niri_ipc::roadbed::RoadbedPrivacyStatus {
+                    enabled: state.niri.roadbed.privacy.enabled,
+                    default_mode: match state.niri.roadbed.privacy.default_mode {
+                        roadbed_trust::RedactionMode::None => String::from("none"),
+                        roadbed_trust::RedactionMode::SolidNord => String::from("solid_nord"),
+                        roadbed_trust::RedactionMode::HeavyBlur => String::from("heavy_blur"),
+                        roadbed_trust::RedactionMode::Omit => String::from("omit"),
+                    },
+                    redact_app_ids: state.niri.roadbed.privacy.redact_app_ids(),
+                    active_screencasts: state.niri.roadbed.privacy.active_screencasts(),
+                };
+                let _ = tx.send_blocking(status);
+            });
+            let status = rx
+                .recv()
+                .await
+                .map_err(|_| String::from("error reading privacy status"))?;
+            Response::RoadbedPrivacyStatus(status)
         }
     };
 

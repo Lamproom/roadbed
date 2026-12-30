@@ -137,6 +137,12 @@ pub enum Request {
     RoadbedSidingList,
     /// Query the currently active anchored drawer.
     RoadbedDrawerStatus,
+    /// Query exact screen-space tiled and floating window rectangles.
+    RoadbedWindowRects,
+    /// Query Trusted Attention overlay and blocked synthetic input status.
+    RoadbedTrustStatus,
+    /// Query capture-plane privacy redaction rules and screencast count.
+    RoadbedPrivacyStatus,
 }
 
 /// Reply from niri to client.
@@ -191,6 +197,12 @@ pub enum Response {
     RoadbedSidingWindows(Vec<roadbed::RoadbedSidingWindow>),
     /// Active anchored drawer geometry.
     RoadbedDrawerStatus(roadbed::RoadbedDrawerStatus),
+    /// Exact screen-space tiled and floating window rectangles.
+    RoadbedWindowRects(Vec<roadbed::RoadbedWindowRect>),
+    /// Trusted Attention overlay status.
+    RoadbedTrustStatus(roadbed::RoadbedTrustStatus),
+    /// Capture-plane privacy redaction status.
+    RoadbedPrivacyStatus(roadbed::RoadbedPrivacyStatus),
 }
 
 /// Overview information.

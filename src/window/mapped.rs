@@ -69,6 +69,9 @@ pub struct Mapped {
     /// Up-to-date rules.
     rules: ResolvedWindowRules,
 
+    /// Dynamic capture-plane redaction override managed by Roadbed privacy rules.
+    roadbed_block_out: Option<niri_config::BlockOutFrom>,
+
     /// Whether the window rules need to be recomputed.
     ///
     /// This is not used in all cases; for example, app ID and title changes recompute the rules
@@ -305,6 +308,7 @@ impl Mapped {
             credentials,
             pre_commit_hook: hook,
             rules,
+            roadbed_block_out: None,
             need_to_recompute_rules: false,
             needs_configure: false,
             needs_frame_callback: false,
@@ -343,6 +347,18 @@ impl Mapped {
 
     pub fn toplevel(&self) -> &ToplevelSurface {
         self.window.toplevel().expect("no X11 support")
+    }
+
+    /// Sets or clears Roadbed's capture-plane redaction override, updating the
+    /// solid-color replacement buffer to Nord `#2e3440` when active.
+    pub fn set_roadbed_block_out(&mut self, block_out: Option<niri_config::BlockOutFrom>) {
+        self.roadbed_block_out = block_out;
+        let color = if block_out.is_some() {
+            [0x2e as f32 / 255.0, 0x34 as f32 / 255.0, 0x40 as f32 / 255.0, 1.0]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        };
+        self.block_out_buffer.borrow_mut().set_color(color);
     }
 
     /// Recomputes the resolved window rules and returns whether they changed.
@@ -1494,6 +1510,10 @@ impl LayoutElement for Mapped {
 
     fn rules(&self) -> &ResolvedWindowRules {
         &self.rules
+    }
+
+    fn effective_block_out_from(&self) -> Option<niri_config::BlockOutFrom> {
+        self.roadbed_block_out.or(self.rules.block_out_from)
     }
 
     fn take_animation_snapshot(&mut self) -> Option<LayoutElementRenderSnapshot> {

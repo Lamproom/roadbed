@@ -1366,7 +1366,7 @@ impl<W: LayoutElement> Tile<W> {
         focus_ring: bool,
         push: &mut dyn FnMut(TileRenderElement<R>),
     ) {
-        if ctx.target.should_hide(self.window.rules().block_out_from) {
+        if ctx.target.should_hide(self.window.effective_block_out_from()) {
             return;
         }
 
@@ -1562,7 +1562,7 @@ impl<W: LayoutElement> Tile<W> {
             contents,
             contents_with_blocked_out_bg,
             blocked_out_contents,
-            block_out_from: self.window.rules().block_out_from,
+            block_out_from: self.window.effective_block_out_from(),
             size: self.animated_tile_size(),
             texture: Default::default(),
             texture_with_blocked_out_bg: Default::default(),

@@ -826,6 +826,9 @@ impl ScreencopyHandler for State {
 
 impl VirtualPointerHandler for State {
     fn process_virtual_pointer_event(&mut self, event: InputEvent<VirtualPointerBackend>) {
+        if self.niri.roadbed_check_synthetic_input("virtual-pointer") {
+            return;
+        }
         self.process_input_event(event);
     }
 }

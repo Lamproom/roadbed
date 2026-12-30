@@ -326,6 +326,11 @@ pub trait LayoutElement {
 
     fn rules(&self) -> &ResolvedWindowRules;
 
+    /// Returns the effective `block_out_from` rule, including Roadbed privacy overrides.
+    fn effective_block_out_from(&self) -> Option<niri_config::BlockOutFrom> {
+        self.rules().block_out_from
+    }
+
     /// Runs periodic clean-up tasks.
     fn refresh(&self);
 

@@ -3375,6 +3375,83 @@ impl Niri {
         self.roadbed.siding.next_timer_interval()
     }
 
+    /// Returns true if synthetic input should be dropped because Trusted Attention is active.
+    pub fn roadbed_check_synthetic_input(&mut self, source: &str) -> bool {
+        if self.roadbed.trust.classify_input(true) == roadbed_trust::InputDisposition::RejectSynthetic
+        {
+            if let Some(session) = self.roadbed.trust.active_session() {
+                if let Some(surf) = self.roadbed.attention_surfaces.get(&session.surface_id) {
+                    if smithay::reexports::wayland_server::Resource::is_alive(surf) {
+                        surf.synthetic_input_blocked(source.to_owned());
+                    }
+                }
+            }
+            warn!("blocked synthetic input from {source} during Trusted Attention grab");
+            return true;
+        }
+        false
+    }
+
+    /// Collects exact screen-space tiled and floating window rectangles across all outputs.
+    pub fn roadbed_window_rects(&self) -> Vec<roadbed_trust::WindowScreenRect> {
+        let mut rects = Vec::new();
+        self.layout.with_windows(|mapped, output, _ws_id, win_layout| {
+            let Some(pos_in_ws) = win_layout.tile_pos_in_workspace_view else {
+                return;
+            };
+            let out_name = output.map(Output::name).unwrap_or_default();
+            let out_loc = output
+                .and_then(|o| self.global_space.output_geometry(o))
+                .map(|g| g.loc)
+                .unwrap_or_default();
+            let (app_id, title) = crate::utils::with_toplevel_role(mapped.toplevel(), |role| {
+                (
+                    role.app_id.clone().unwrap_or_default(),
+                    role.title.clone().unwrap_or_default(),
+                )
+            });
+            let wid = mapped.id().get();
+            let redaction = self.roadbed.privacy.policy_for_window(wid, &app_id);
+            rects.push(roadbed_trust::WindowScreenRect {
+                window_id: wid,
+                app_id,
+                title,
+                output: out_name,
+                x: f64::from(out_loc.x) + pos_in_ws.0,
+                y: f64::from(out_loc.y) + pos_in_ws.1,
+                width: win_layout.tile_size.0,
+                height: win_layout.tile_size.1,
+                floating: mapped.is_floating(),
+                redaction,
+            });
+        });
+        rects
+    }
+
+    /// Re-applies Roadbed privacy capture-plane redaction rules to every mapped window.
+    pub fn roadbed_sync_privacy_all(&mut self) {
+        let privacy = self.roadbed.privacy.clone();
+        self.layout.with_windows_mut(|mapped, _| {
+            let app_id = crate::utils::with_toplevel_role(mapped.toplevel(), |role| {
+                role.app_id.clone().unwrap_or_default()
+            });
+            let mode = privacy.policy_for_window(mapped.id().get(), &app_id);
+            let block_out = match mode {
+                roadbed_trust::RedactionMode::None => None,
+                roadbed_trust::RedactionMode::SolidNord
+                | roadbed_trust::RedactionMode::HeavyBlur => Some(niri_config::BlockOutFrom {
+                    target: niri_config::BlockOutTarget::ScreenCapture,
+                    kind: niri_config::BlockOutKind::Fill,
+                }),
+                roadbed_trust::RedactionMode::Omit => Some(niri_config::BlockOutFrom {
+                    target: niri_config::BlockOutTarget::ScreenCapture,
+                    kind: niri_config::BlockOutKind::Hide,
+                }),
+            };
+            mapped.set_roadbed_block_out(block_out);
+        });
+    }
+
     #[cfg(feature = "dbus")]
     pub fn inhibit_power_key(&mut self) -> anyhow::Result<()> {
         let conn = zbus::blocking::Connection::system()?;

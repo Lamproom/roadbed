@@ -34,6 +34,9 @@ pub struct VirtualKeyboardKeymap {
 
 impl VirtualKeyboardHandler for State {
     fn process_virtual_keyboard_event(&mut self, event: InputEvent<VirtualKeyboardBackend>) {
+        if self.niri.roadbed_check_synthetic_input("virtual-keyboard") {
+            return;
+        }
         match event {
             InputEvent::Keyboard { event } => {
                 let device = event.device();

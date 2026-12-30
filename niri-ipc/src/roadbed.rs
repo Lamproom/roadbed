@@ -77,3 +77,59 @@ pub struct RoadbedDrawerStatus {
     /// Drawer height.
     pub height: Option<i32>,
 }
+
+/// Exact screen-space geometry for one mapped tiled or floating window.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct RoadbedWindowRect {
+    /// Compositor window id.
+    pub window_id: u64,
+    /// Wayland app id or X11 class.
+    pub app_id: String,
+    /// Window title.
+    pub title: String,
+    /// Output name containing this window.
+    pub output: String,
+    /// Global logical X coordinate.
+    pub x: f64,
+    /// Global logical Y coordinate.
+    pub y: f64,
+    /// Window width in logical pixels.
+    pub width: f64,
+    /// Window height in logical pixels.
+    pub height: f64,
+    /// Whether this window is floating.
+    pub floating: bool,
+    /// Effective capture-plane redaction mode (`none`, `solid_nord`, `heavy_blur`, `omit`).
+    pub redaction: String,
+}
+
+/// Status of the Trusted Attention exclusive grab plane.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct RoadbedTrustStatus {
+    /// Whether an exclusive Trusted Attention session is currently active.
+    pub active: bool,
+    /// Executable basename of the holding client, if active.
+    pub client_bin: Option<String>,
+    /// Prompt reason reported by the client, if active.
+    pub reason: Option<String>,
+    /// 6-character hex nonce rendered in compositor chrome, if active.
+    pub nonce: Option<String>,
+    /// Count of synthetic virtual keyboard/pointer events dropped during grabs.
+    pub blocked_synthetic_inputs: u64,
+}
+
+/// Summary of capture-plane privacy redaction settings.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct RoadbedPrivacyStatus {
+    /// Whether privacy redaction is enabled.
+    pub enabled: bool,
+    /// Default redaction mode for matched sensitive app IDs.
+    pub default_mode: String,
+    /// Redacted app ID list.
+    pub redact_app_ids: Vec<String>,
+    /// Number of active screencasts reported to privacy tracking.
+    pub active_screencasts: u32,
+}

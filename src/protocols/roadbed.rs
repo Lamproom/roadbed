@@ -4,13 +4,19 @@
 use std::sync::Mutex;
 
 use roadbed_proto::security::PrivilegedClientGate;
+use roadbed_proto::server::attention::zlr_attention_manager_v1::{self, ZlrAttentionManagerV1};
+use roadbed_proto::server::attention::zlr_attention_surface_v1::{self, ZlrAttentionSurfaceV1};
 use roadbed_proto::server::drawer::zlr_drawer_manager_v1::{self, ZlrDrawerManagerV1};
 use roadbed_proto::server::drawer::zlr_drawer_surface_v1::{self, ZlrDrawerSurfaceV1};
+use roadbed_proto::server::privacy::zlr_privacy_manager_v1::{self, ZlrPrivacyManagerV1};
+use roadbed_proto::server::privacy::zlr_privacy_surface_v1::{self, ZlrPrivacySurfaceV1};
 use roadbed_proto::server::siding::zlr_siding_manager_v1::{self, ZlrSidingManagerV1};
 use roadbed_proto::server::siding::zlr_siding_token_v1::{self, ZlrSidingTokenV1};
 use roadbed_proto::server::siding::zlr_siding_window_v1::{self, ZlrSidingWindowV1};
 use roadbed_siding::{compute_drawer_rect, AnchorSpec, DrawerEdge};
+use roadbed_trust::{RedactionMode, TrustError};
 use smithay::reexports::wayland_server::backend::GlobalId;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
 };
@@ -36,19 +42,35 @@ pub fn client_is_privileged_shell(client: &Client) -> bool {
 pub struct RoadbedProtocolsState {
     pub drawer_global: GlobalId,
     pub siding_global: GlobalId,
+    pub attention_global: GlobalId,
+    pub privacy_global: GlobalId,
 }
 
 impl RoadbedProtocolsState {
     pub fn new(display: &DisplayHandle) -> Self {
-        let drawer_global =
-            display.create_global::<State, ZlrDrawerManagerV1, _>(1, EmptyData);
-        let siding_global =
-            display.create_global::<State, ZlrSidingManagerV1, _>(1, EmptyData);
+        let drawer_global = display.create_global::<State, ZlrDrawerManagerV1, _>(1, EmptyData);
+        let siding_global = display.create_global::<State, ZlrSidingManagerV1, _>(1, EmptyData);
+        let attention_global =
+            display.create_global::<State, ZlrAttentionManagerV1, _>(1, EmptyData);
+        let privacy_global = display.create_global::<State, ZlrPrivacyManagerV1, _>(1, EmptyData);
         Self {
             drawer_global,
             siding_global,
+            attention_global,
+            privacy_global,
         }
     }
+}
+
+/// Per-surface Trusted Attention metadata.
+pub struct AttentionSurfaceData {
+    pub surface_id: u64,
+    pub reason: String,
+}
+
+/// Per-surface privacy redaction metadata.
+pub struct PrivacySurfaceData {
+    pub surface: WlSurface,
 }
 
 /// Per-surface drawer anchor state attached to a `zlr_drawer_surface_v1`.
@@ -333,6 +355,230 @@ impl Dispatch<ZlrSidingWindowV1, SidingWindowData> for State {
                 state.niri.roadbed.siding_handles.remove(&data.window_id);
             }
             _ => {}
+        }
+    }
+}
+
+impl GlobalDispatch<ZlrAttentionManagerV1, EmptyData> for State {
+    fn bind(
+        state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZlrAttentionManagerV1>,
+        _data: &EmptyData,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let mgr = data_init.init(resource, ());
+        let active = state.niri.roadbed.trust.active_session();
+        mgr.state(
+            u32::from(active.is_some()),
+            active.map(|s| s.client_bin.clone()),
+        );
+    }
+
+    fn can_view(client: Client, _data: &EmptyData) -> bool {
+        client_is_privileged_shell(&client)
+    }
+}
+
+impl Dispatch<ZlrAttentionManagerV1, ()> for State {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &ZlrAttentionManagerV1,
+        request: zlr_attention_manager_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let zlr_attention_manager_v1::Request::CreateAttentionSurface {
+            id,
+            surface: _,
+            reason,
+        } = request
+        {
+            let surface_id = state.niri.roadbed.next_attention_id;
+            state.niri.roadbed.next_attention_id += 1;
+            let handle = data_init.init(
+                id,
+                AttentionSurfaceData {
+                    surface_id,
+                    reason,
+                },
+            );
+            state
+                .niri
+                .roadbed
+                .attention_surfaces
+                .insert(surface_id, handle);
+        }
+    }
+}
+
+impl Dispatch<ZlrAttentionSurfaceV1, AttentionSurfaceData> for State {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &ZlrAttentionSurfaceV1,
+        request: zlr_attention_surface_v1::Request,
+        data: &AttentionSurfaceData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zlr_attention_surface_v1::Request::BeginGrab => {
+                let exe_name = client
+                    .get_data::<ClientState>()
+                    .and_then(|c| c.peer_exe_name.as_deref());
+                match state.niri.roadbed.trust.begin_session(
+                    data.surface_id,
+                    exe_name,
+                    data.reason.clone(),
+                ) {
+                    Ok(session) => {
+                        resource.granted(session.nonce);
+                        state.niri.queue_redraw_all();
+                    }
+                    Err(TrustError::Disabled) => {
+                        resource.denied(
+                            zlr_attention_surface_v1::Error::UnauthorizedClient,
+                            String::from("Trusted Attention plane is disabled"),
+                        );
+                    }
+                    Err(TrustError::UnauthorizedClient(bin)) => {
+                        resource.denied(
+                            zlr_attention_surface_v1::Error::UnauthorizedClient,
+                            format!("client binary '{bin}' is not in trust allow_bins"),
+                        );
+                    }
+                    Err(TrustError::AlreadyActive(holder)) => {
+                        resource.denied(
+                            zlr_attention_surface_v1::Error::AlreadyActive,
+                            format!("Trusted Attention grab already held by '{holder}'"),
+                        );
+                    }
+                }
+            }
+            zlr_attention_surface_v1::Request::EndGrab => {
+                if state.niri.roadbed.trust.end_session(data.surface_id) {
+                    state.niri.queue_redraw_all();
+                }
+            }
+            zlr_attention_surface_v1::Request::Destroy => {
+                state.niri.roadbed.trust.end_session(data.surface_id);
+                state
+                    .niri
+                    .roadbed
+                    .attention_surfaces
+                    .remove(&data.surface_id);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl GlobalDispatch<ZlrPrivacyManagerV1, EmptyData> for State {
+    fn bind(
+        state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZlrPrivacyManagerV1>,
+        _data: &EmptyData,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let mgr = data_init.init(resource, ());
+        mgr.screencast_status(state.niri.roadbed.privacy.active_screencasts());
+    }
+
+    fn can_view(client: Client, _data: &EmptyData) -> bool {
+        client_is_privileged_shell(&client)
+    }
+}
+
+impl Dispatch<ZlrPrivacyManagerV1, ()> for State {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZlrPrivacyManagerV1,
+        request: zlr_privacy_manager_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zlr_privacy_manager_v1::Request::GetPrivacySurface { id, surface } => {
+                data_init.init(id, PrivacySurfaceData { surface });
+            }
+            zlr_privacy_manager_v1::Request::QueryWindowRects => {
+                for rect in state.niri.roadbed_window_rects() {
+                    resource.window_rect(
+                        rect.window_id as u32,
+                        rect.app_id,
+                        rect.title,
+                        rect.output,
+                        rect.x.round() as i32,
+                        rect.y.round() as i32,
+                        rect.width.round() as i32,
+                        rect.height.round() as i32,
+                        u32::from(rect.floating),
+                        match rect.redaction {
+                            RedactionMode::None => zlr_privacy_manager_v1::RedactionMode::None,
+                            RedactionMode::SolidNord => {
+                                zlr_privacy_manager_v1::RedactionMode::SolidNord
+                            }
+                            RedactionMode::HeavyBlur => {
+                                zlr_privacy_manager_v1::RedactionMode::HeavyBlur
+                            }
+                            RedactionMode::Omit => zlr_privacy_manager_v1::RedactionMode::Omit,
+                        },
+                    );
+                }
+                resource.window_rects_done();
+            }
+            zlr_privacy_manager_v1::Request::Destroy => {}
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZlrPrivacySurfaceV1, PrivacySurfaceData> for State {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &ZlrPrivacySurfaceV1,
+        request: zlr_privacy_surface_v1::Request,
+        data: &PrivacySurfaceData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let zlr_privacy_surface_v1::Request::SetRedaction { mode } = request {
+            let mode = match mode {
+                WEnum::Value(m) => RedactionMode::from_u32(m as u32),
+                WEnum::Unknown(v) => RedactionMode::from_u32(v),
+            };
+            if let Some((mapped, _)) = state
+                .niri
+                .layout
+                .find_window_and_output_mut(&data.surface)
+            {
+                let wid = mapped.id().get();
+                state.niri.roadbed.privacy.set_window_override(wid, mode);
+                let block_out = match mode {
+                    RedactionMode::None => None,
+                    RedactionMode::SolidNord | RedactionMode::HeavyBlur => {
+                        Some(niri_config::BlockOutFrom {
+                            target: niri_config::BlockOutTarget::ScreenCapture,
+                            kind: niri_config::BlockOutKind::Fill,
+                        })
+                    }
+                    RedactionMode::Omit => Some(niri_config::BlockOutFrom {
+                        target: niri_config::BlockOutTarget::ScreenCapture,
+                        kind: niri_config::BlockOutKind::Hide,
+                    }),
+                };
+                mapped.set_roadbed_block_out(block_out);
+                state.niri.queue_redraw_all();
+            }
         }
     }
 }
