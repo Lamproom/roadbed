@@ -177,7 +177,8 @@ impl RoadbedState {
         }
         self.drawer_surfaces.retain(|_, surf| surf.is_alive());
         self.siding_handles.retain(|_, handle| handle.is_alive());
-        self.attention_surfaces.retain(|_, handle| handle.is_alive());
+        self.attention_surfaces
+            .retain(|_, handle| handle.is_alive());
     }
 }
 

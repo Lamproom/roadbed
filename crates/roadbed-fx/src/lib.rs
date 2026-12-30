@@ -7,7 +7,9 @@ pub mod tree;
 use std::collections::BTreeMap;
 
 pub use choreography::{FxWindowState, RgbaColor};
-pub use styles::{evaluate_zoom_factor, FxTransform, LayerExitSnapshot, SlideDir, WindowStyle, WorkspaceStyle};
+pub use styles::{
+    evaluate_zoom_factor, FxTransform, LayerExitSnapshot, SlideDir, WindowStyle, WorkspaceStyle,
+};
 pub use tree::{AnimNode, AnimSpec, AnimationTree, Curve};
 
 /// Embedded GLSL ES fragment shader for Lp-norm superellipse clipping.
@@ -34,7 +36,14 @@ pub struct FxEngine {
 
 impl Default for FxEngine {
     fn default() -> Self {
-        Self::new(true, 2.0, 0.3, true, 0.0, vec![String::from("lineside-picker")])
+        Self::new(
+            true,
+            2.0,
+            0.3,
+            true,
+            0.0,
+            vec![String::from("lineside-picker")],
+        )
     }
 }
 
@@ -149,7 +158,14 @@ mod tests {
         assert_eq!(Curve::EASE.sample(0.0), 0.0);
         assert_eq!(Curve::EASE.sample(1.0), 1.0);
         assert!(Curve::OVERSHOT.sample(0.6) > 0.9);
-        assert!(Curve::Spring { damping_ratio: 0.8, stiffness: 300.0 }.sample(0.5) > 0.5);
+        assert!(
+            Curve::Spring {
+                damping_ratio: 0.8,
+                stiffness: 300.0
+            }
+            .sample(0.5)
+                > 0.5
+        );
 
         let w0 = WindowStyle::Popin { start_pct: 80.0 }.evaluate(0.0, 1000.0, 800.0);
         assert!((w0.scale_x - 0.8).abs() < 1e-6);

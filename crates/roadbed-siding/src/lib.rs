@@ -358,15 +358,27 @@ impl DrawerRect {
 /// Computes an output-clamped drawer rectangle centered on the clicked bar icon.
 pub fn compute_drawer_rect(spec: AnchorSpec) -> DrawerRect {
     const MARGIN: i32 = 8;
-    let width = spec.drawer_width.max(1).min((spec.output_width - MARGIN * 2).max(1));
-    let height = spec.drawer_height.max(1).min((spec.output_height - MARGIN * 2).max(1));
+    let width = spec
+        .drawer_width
+        .max(1)
+        .min((spec.output_width - MARGIN * 2).max(1));
+    let height = spec
+        .drawer_height
+        .max(1)
+        .min((spec.output_height - MARGIN * 2).max(1));
     let icon_cx = spec.icon_x + spec.icon_width / 2;
     let icon_cy = spec.icon_y + spec.icon_height / 2;
 
     let (raw_x, raw_y) = match spec.edge {
-        DrawerEdge::Top => (icon_cx - width / 2, spec.icon_y + spec.icon_height + spec.inset),
+        DrawerEdge::Top => (
+            icon_cx - width / 2,
+            spec.icon_y + spec.icon_height + spec.inset,
+        ),
         DrawerEdge::Bottom => (icon_cx - width / 2, spec.icon_y - spec.inset - height),
-        DrawerEdge::Left => (spec.icon_x + spec.icon_width + spec.inset, icon_cy - height / 2),
+        DrawerEdge::Left => (
+            spec.icon_x + spec.icon_width + spec.inset,
+            icon_cy - height / 2,
+        ),
         DrawerEdge::Right => (spec.icon_x - spec.inset - width, icon_cy - height / 2),
     };
 
@@ -494,7 +506,9 @@ mod tests {
         });
         let t0 = Instant::now();
         assert_eq!(engine.due_frame_ticks(t0), vec![(42, 1, 60)]);
-        assert!(engine.due_frame_ticks(t0 + Duration::from_millis(5)).is_empty());
+        assert!(engine
+            .due_frame_ticks(t0 + Duration::from_millis(5))
+            .is_empty());
         assert_eq!(
             engine.due_frame_ticks(t0 + Duration::from_millis(18)),
             vec![(42, 2, 60)]

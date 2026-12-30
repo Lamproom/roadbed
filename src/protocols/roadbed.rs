@@ -113,7 +113,14 @@ impl GlobalDispatch<ZlrDrawerManagerV1, EmptyData> for State {
         data_init: &mut DataInit<'_, Self>,
     ) {
         let mgr = data_init.init(resource, ());
-        mgr.active_drawer(state.niri.roadbed.drawers.active_drawer().map(str::to_owned));
+        mgr.active_drawer(
+            state
+                .niri
+                .roadbed
+                .drawers
+                .active_drawer()
+                .map(str::to_owned),
+        );
     }
 
     fn can_view(client: Client, _data: &EmptyData) -> bool {
@@ -144,11 +151,7 @@ impl Dispatch<ZlrDrawerManagerV1, ()> for State {
                     anchor: Mutex::new(None),
                 },
             );
-            state
-                .niri
-                .roadbed
-                .drawer_surfaces
-                .insert(drawer_id, surf);
+            state.niri.roadbed.drawer_surfaces.insert(drawer_id, surf);
         }
     }
 }
@@ -184,11 +187,7 @@ impl Dispatch<ZlrDrawerSurfaceV1, DrawerSurfaceData> for State {
                     .niri
                     .global_space
                     .outputs()
-                    .find(|o| {
-                        output_name
-                            .as_deref()
-                            .is_none_or(|name| o.name() == name)
-                    })
+                    .find(|o| output_name.as_deref().is_none_or(|name| o.name() == name))
                     .and_then(|o| o.current_mode())
                     .map(|m| (m.size.w.max(1), m.size.h.max(1)))
                     .unwrap_or((2560, 1440));
@@ -290,10 +289,7 @@ impl Dispatch<ZlrSidingManagerV1, ()> for State {
                 mute,
                 ttl_secs,
             } => {
-                let muted = matches!(
-                    mute,
-                    WEnum::Value(zlr_siding_manager_v1::MutePolicy::Muted)
-                );
+                let muted = matches!(mute, WEnum::Value(zlr_siding_manager_v1::MutePolicy::Muted));
                 let tok = state.niri.roadbed.siding.issue_token(
                     label,
                     Some(target_hz),
@@ -413,13 +409,7 @@ impl Dispatch<ZlrAttentionManagerV1, ()> for State {
         {
             let surface_id = state.niri.roadbed.next_attention_id;
             state.niri.roadbed.next_attention_id += 1;
-            let handle = data_init.init(
-                id,
-                AttentionSurfaceData {
-                    surface_id,
-                    reason,
-                },
-            );
+            let handle = data_init.init(id, AttentionSurfaceData { surface_id, reason });
             state
                 .niri
                 .roadbed
@@ -570,11 +560,7 @@ impl Dispatch<ZlrPrivacySurfaceV1, PrivacySurfaceData> for State {
                 WEnum::Value(m) => RedactionMode::from_u32(m as u32),
                 WEnum::Unknown(v) => RedactionMode::from_u32(v),
             };
-            if let Some((mapped, _)) = state
-                .niri
-                .layout
-                .find_window_and_output_mut(&data.surface)
-            {
+            if let Some((mapped, _)) = state.niri.layout.find_window_and_output_mut(&data.surface) {
                 let wid = mapped.id().get();
                 state.niri.roadbed.privacy.set_window_override(wid, mode);
                 let block_out = match mode {
@@ -818,7 +804,10 @@ impl Dispatch<ZlrTracksManagerV1, ()> for State {
             zlr_tracks_manager_v1::Request::ActivateTrack { track_id } => {
                 state.niri.roadbed.tracks.activate_track(&track_id);
             }
-            zlr_tracks_manager_v1::Request::SetTrackLamp { track_id, state: lamp } => {
+            zlr_tracks_manager_v1::Request::SetTrackLamp {
+                track_id,
+                state: lamp,
+            } => {
                 let lamp = match lamp {
                     WEnum::Value(l) => LampState::from_u32(l as u32),
                     WEnum::Unknown(v) => LampState::from_u32(v),
@@ -839,7 +828,14 @@ impl Dispatch<ZlrTracksManagerV1, ()> for State {
                         LampState::Alarm => zlr_tracks_manager_v1::LampState::Alarm,
                         LampState::Ok => zlr_tracks_manager_v1::LampState::Ok,
                     };
-                    resource.track(t.id, t.name, t.project, t.repo_path, u32::from(t.active), lamp);
+                    resource.track(
+                        t.id,
+                        t.name,
+                        t.project,
+                        t.repo_path,
+                        u32::from(t.active),
+                        lamp,
+                    );
                 }
                 resource.tracks_done();
             }

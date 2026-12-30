@@ -1832,8 +1832,8 @@ impl State {
                 .set_host_cursor_visible(config.debug.nested_show_host_cursor);
         }
 
-        let roadbed_config_update = (config.roadbed != old_config.roadbed)
-            .then(|| config.roadbed.clone());
+        let roadbed_config_update =
+            (config.roadbed != old_config.roadbed).then(|| config.roadbed.clone());
 
         // We need &mut self to reload the xkb config, so just store it here.
         if config.input.keyboard.xkb != old_config.input.keyboard.xkb {
@@ -2860,7 +2860,8 @@ impl Niri {
         let xx_hotkey_state =
             XxHotkeyManagerState::new::<State, _>(&display_handle, client_is_unrestricted);
 
-        let roadbed_protocols = crate::protocols::roadbed::RoadbedProtocolsState::new(&display_handle);
+        let roadbed_protocols =
+            crate::protocols::roadbed::RoadbedProtocolsState::new(&display_handle);
 
         #[cfg(test)]
         let single_pixel_buffer_state = SinglePixelBufferState::new::<State>(&display_handle);
@@ -2970,11 +2971,9 @@ impl Niri {
             let socket_name = socket_source.socket_name().to_os_string();
             event_loop
                 .insert_source(socket_source, move |client, _, state| {
-                    state.niri.insert_client(NewClient::public(
-                        client,
-                        false,
-                        false,
-                    ));
+                    state
+                        .niri
+                        .insert_client(NewClient::public(client, false, false));
                 })
                 .unwrap();
 
@@ -2985,11 +2984,9 @@ impl Niri {
                 Ok(restricted) => {
                     event_loop
                         .insert_source(restricted, move |client, _, state| {
-                            state.niri.insert_client(NewClient::public(
-                                client,
-                                true,
-                                false,
-                            ));
+                            state
+                                .niri
+                                .insert_client(NewClient::public(client, true, false));
                         })
                         .unwrap();
                 }
@@ -3019,7 +3016,9 @@ impl Niri {
                                                 break;
                                             }
                                             Err(err) => {
-                                                warn!("error accepting shell socket client: {err:?}");
+                                                warn!(
+                                                    "error accepting shell socket client: {err:?}"
+                                                );
                                                 break;
                                             }
                                         }
@@ -3031,7 +3030,10 @@ impl Niri {
                             Some(path)
                         }
                         Err(err) => {
-                            warn!("error binding privileged shell socket {}: {err:?}", path.display());
+                            warn!(
+                                "error binding privileged shell socket {}: {err:?}",
+                                path.display()
+                            );
                             None
                         }
                     }
@@ -3385,7 +3387,8 @@ impl Niri {
 
     /// Returns true if synthetic input should be dropped because Trusted Attention is active.
     pub fn roadbed_check_synthetic_input(&mut self, source: &str) -> bool {
-        if self.roadbed.trust.classify_input(true) == roadbed_trust::InputDisposition::RejectSynthetic
+        if self.roadbed.trust.classify_input(true)
+            == roadbed_trust::InputDisposition::RejectSynthetic
         {
             if let Some(session) = self.roadbed.trust.active_session() {
                 if let Some(surf) = self.roadbed.attention_surfaces.get(&session.surface_id) {
@@ -3403,36 +3406,37 @@ impl Niri {
     /// Collects exact screen-space tiled and floating window rectangles across all outputs.
     pub fn roadbed_window_rects(&self) -> Vec<roadbed_trust::WindowScreenRect> {
         let mut rects = Vec::new();
-        self.layout.with_windows(|mapped, output, _ws_id, win_layout| {
-            let Some(pos_in_ws) = win_layout.tile_pos_in_workspace_view else {
-                return;
-            };
-            let out_name = output.map(Output::name).unwrap_or_default();
-            let out_loc = output
-                .and_then(|o| self.global_space.output_geometry(o))
-                .map(|g| g.loc)
-                .unwrap_or_default();
-            let (app_id, title) = crate::utils::with_toplevel_role(mapped.toplevel(), |role| {
-                (
-                    role.app_id.clone().unwrap_or_default(),
-                    role.title.clone().unwrap_or_default(),
-                )
+        self.layout
+            .with_windows(|mapped, output, _ws_id, win_layout| {
+                let Some(pos_in_ws) = win_layout.tile_pos_in_workspace_view else {
+                    return;
+                };
+                let out_name = output.map(Output::name).unwrap_or_default();
+                let out_loc = output
+                    .and_then(|o| self.global_space.output_geometry(o))
+                    .map(|g| g.loc)
+                    .unwrap_or_default();
+                let (app_id, title) = crate::utils::with_toplevel_role(mapped.toplevel(), |role| {
+                    (
+                        role.app_id.clone().unwrap_or_default(),
+                        role.title.clone().unwrap_or_default(),
+                    )
+                });
+                let wid = mapped.id().get();
+                let redaction = self.roadbed.privacy.policy_for_window(wid, &app_id);
+                rects.push(roadbed_trust::WindowScreenRect {
+                    window_id: wid,
+                    app_id,
+                    title,
+                    output: out_name,
+                    x: f64::from(out_loc.x) + pos_in_ws.0,
+                    y: f64::from(out_loc.y) + pos_in_ws.1,
+                    width: win_layout.tile_size.0,
+                    height: win_layout.tile_size.1,
+                    floating: mapped.is_floating(),
+                    redaction,
+                });
             });
-            let wid = mapped.id().get();
-            let redaction = self.roadbed.privacy.policy_for_window(wid, &app_id);
-            rects.push(roadbed_trust::WindowScreenRect {
-                window_id: wid,
-                app_id,
-                title,
-                output: out_name,
-                x: f64::from(out_loc.x) + pos_in_ws.0,
-                y: f64::from(out_loc.y) + pos_in_ws.1,
-                width: win_layout.tile_size.0,
-                height: win_layout.tile_size.1,
-                floating: mapped.is_floating(),
-                redaction,
-            });
-        });
         rects
     }
 
@@ -4948,9 +4952,10 @@ impl Niri {
 
         let mut inhibitors = Vec::new();
         for surface in &self.idle_inhibiting_surfaces {
-            let output_name =
-                with_states(surface, |states| surface_primary_scanout_output(surface, states))
-                    .map(|o| o.name());
+            let output_name = with_states(surface, |states| {
+                surface_primary_scanout_output(surface, states)
+            })
+            .map(|o| o.name());
             let (app_id, title, pid) = self
                 .layout
                 .find_window_and_output(surface)

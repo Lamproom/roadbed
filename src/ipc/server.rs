@@ -474,7 +474,12 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
                         .map(|p| p.display().to_string()),
                     siding_workspace: state.niri.roadbed.siding.workspace_name.clone(),
                     active_profile: state.niri.roadbed.tracks.profile().to_owned(),
-                    active_drawer: state.niri.roadbed.drawers.active_drawer().map(str::to_owned),
+                    active_drawer: state
+                        .niri
+                        .roadbed
+                        .drawers
+                        .active_drawer()
+                        .map(str::to_owned),
                     trust_active: state.niri.roadbed.trust.is_active(),
                     blocked_focus_steals: state.niri.roadbed.siding.blocked_steals(),
                 };
@@ -546,7 +551,12 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
             ctx.event_loop.insert_idle(move |state| {
                 let rect = state.niri.roadbed.drawers.active_rect();
                 let status = niri_ipc::roadbed::RoadbedDrawerStatus {
-                    active_drawer: state.niri.roadbed.drawers.active_drawer().map(str::to_owned),
+                    active_drawer: state
+                        .niri
+                        .roadbed
+                        .drawers
+                        .active_drawer()
+                        .map(str::to_owned),
                     x: rect.map(|r| r.x),
                     y: rect.map(|r| r.y),
                     width: rect.map(|r| r.width),
@@ -669,7 +679,11 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
         Request::RoadbedOledBlank { output, blanked } => {
             let (tx, rx) = async_channel::bounded(1);
             ctx.event_loop.insert_idle(move |state| {
-                state.niri.roadbed.oled.set_blank(output.as_deref(), blanked);
+                state
+                    .niri
+                    .roadbed
+                    .oled
+                    .set_blank(output.as_deref(), blanked);
                 state.niri.queue_redraw_all();
                 let _ = tx.send_blocking(());
             });

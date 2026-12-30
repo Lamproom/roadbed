@@ -151,7 +151,8 @@ impl OledCareEngine {
         sorted
             .into_iter()
             .map(|output_name| {
-                let static_dwell_secs = self.dwell_by_output.get(&output_name).copied().unwrap_or(0);
+                let static_dwell_secs =
+                    self.dwell_by_output.get(&output_name).copied().unwrap_or(0);
                 let peak_zone_label = if static_dwell_secs >= 3600 {
                     String::from("top-bar-high")
                 } else if static_dwell_secs >= 900 {

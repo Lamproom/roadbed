@@ -1368,7 +1368,10 @@ impl<W: LayoutElement> Tile<W> {
         focus_ring: bool,
         push: &mut dyn FnMut(TileRenderElement<R>),
     ) {
-        if ctx.target.should_hide(self.window.effective_block_out_from()) {
+        if ctx
+            .target
+            .should_hide(self.window.effective_block_out_from())
+        {
             return;
         }
 

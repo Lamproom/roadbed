@@ -97,7 +97,8 @@ impl Fixture {
 
     pub fn add_client(&mut self) -> ClientId {
         let (sock1, sock2) = UnixStream::pair().unwrap();
-        self.niri().insert_client(NewClient::public(sock1, false, false));
+        self.niri()
+            .insert_client(NewClient::public(sock1, false, false));
 
         let client = Client::new(sock2);
         let id = client.id;

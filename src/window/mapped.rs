@@ -354,7 +354,12 @@ impl Mapped {
     pub fn set_roadbed_block_out(&mut self, block_out: Option<niri_config::BlockOutFrom>) {
         self.roadbed_block_out = block_out;
         let color = if block_out.is_some() {
-            [0x2e as f32 / 255.0, 0x34 as f32 / 255.0, 0x40 as f32 / 255.0, 1.0]
+            [
+                0x2e as f32 / 255.0,
+                0x34 as f32 / 255.0,
+                0x40 as f32 / 255.0,
+                1.0,
+            ]
         } else {
             [0.0, 0.0, 0.0, 1.0]
         };
