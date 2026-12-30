@@ -829,6 +829,10 @@ impl State {
             return;
         };
 
+        if source == KeyboardSource::MAIN && mods_changed {
+            self.prune_roadbed_virtual_mods();
+        }
+
         if result.should_forward() {
             // Forward the key to client.
             if self.niri.roadbed.trust.is_active() {
@@ -1388,6 +1392,7 @@ impl State {
                         }
                     }
                 });
+                self.prune_roadbed_virtual_mods();
             }
             Action::MoveColumnLeft(focus) => {
                 if self.niri.screenshot_ui.is_open() {

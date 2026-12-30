@@ -1617,6 +1617,7 @@ impl State {
                     keyboard.with_xkb_state(self, |mut context| {
                         context.set_layout(new_layout);
                     });
+                    self.prune_roadbed_virtual_mods();
                 }
             }
 
@@ -1657,6 +1658,7 @@ impl State {
             .context("failed to set keymap")?;
         self.niri.virtual_keyboard_keymap = None;
         self.niri.configured_keymap = None;
+        self.niri.roadbed.virtual_mods = Default::default();
         self.restore_keyboard_state(restore);
 
         Ok(())
@@ -1680,7 +1682,24 @@ impl State {
         }
         self.niri.virtual_keyboard_keymap = None;
         self.niri.configured_keymap = None;
+        self.niri.roadbed.virtual_mods = Default::default();
         self.restore_keyboard_state(restore);
+    }
+
+    /// Drops recorded virtual modifier/layout overrides that a physical key or
+    /// layout action has since moved away from the virtual value.
+    pub fn prune_roadbed_virtual_mods(&mut self) {
+        if self.niri.roadbed.virtual_mods.is_empty() {
+            return;
+        }
+        let keyboard = self.niri.seat.get_keyboard().unwrap();
+        let cur = keyboard.modifier_state().serialized;
+        let cur_group =
+            keyboard.with_xkb_state(self, |ctx| ctx.xkb().lock().unwrap().active_layout().0);
+        self.niri
+            .roadbed
+            .virtual_mods
+            .prune_overridden(cur.latched, cur.locked, cur_group);
     }
 
     /// Returns the keyboard state to restore after replacing the seat's keymap (which resets it).
@@ -2487,6 +2506,7 @@ impl State {
                     // keymap ref-count does not outlive `Xkb`.
                     let keymap = unsafe { xkb.keymap() };
                     let mut probe = smithay::input::keyboard::xkb::State::new(keymap);
+                    probe.update_mask(0, 0, cur.locked, 0, 0, cur_group);
                     for &key in &pressed {
                         probe.update_key(key, smithay::input::keyboard::xkb::KeyDirection::Down);
                     }

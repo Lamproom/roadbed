@@ -43,18 +43,26 @@ impl VirtualKeyboardHandler for State {
                     .insert(device.source());
                 let is_ime = self.is_input_method_virtual_keyboard(&device);
                 let is_release = event.state() == smithay::backend::input::KeyState::Released;
-                if is_release {
-                    self.niri
-                        .roadbed
-                        .ime_forwarded_keys
-                        .remove(&event.key_code());
-                }
                 if !is_release && self.niri.roadbed_check_synthetic_input("virtual-keyboard") {
                     return;
                 }
                 if self.niri.roadbed.trust.is_active() && is_ime {
                     // Held virtual keys were already released at Trust entry; do not bypass
                     // input_intercept into the Trust surface during an active session.
+                    return;
+                }
+                if is_release
+                    && !is_ime
+                    && !self.niri.roadbed.trust.is_active()
+                    && self
+                        .niri
+                        .roadbed
+                        .ime_forwarded_keys
+                        .contains(&event.key_code())
+                {
+                    // IME dropped its grab while holding this key; release it cleanly instead of
+                    // letting input_intercept absorb it.
+                    self.forward_input_method_key(&event);
                     return;
                 }
                 if !self.niri.roadbed.trust.is_active() {

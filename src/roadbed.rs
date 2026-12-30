@@ -85,6 +85,20 @@ impl VirtualModifierOverrides {
         }
     }
 
+    /// Drops any recorded override whose live state has moved away from the
+    /// virtual value (for example after a physical toggle or layout switch).
+    pub fn prune_overridden(&mut self, cur_latched: u32, cur_locked: u32, cur_group: u32) {
+        self.latched
+            .retain(|&bit, &mut (_, virt)| (((cur_latched >> bit) & 1) != 0) == virt);
+        self.locked
+            .retain(|&bit, &mut (_, virt)| (((cur_locked >> bit) & 1) != 0) == virt);
+        if let Some((_, virt)) = self.group {
+            if cur_group != virt {
+                self.group = None;
+            }
+        }
+    }
+
     fn record_bits(map: &mut HashMap<u32, (bool, bool)>, before: u32, after: u32) {
         let diff = before ^ after;
         for bit in 0..32u32 {
