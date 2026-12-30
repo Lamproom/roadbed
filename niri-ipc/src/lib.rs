@@ -58,6 +58,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+pub mod roadbed;
 pub mod socket;
 pub mod state;
 
@@ -119,6 +120,23 @@ pub enum Request {
     OverviewState,
     /// Request information about screencasts.
     Casts,
+    /// Request basic Roadbed compositor info and capability status.
+    RoadbedInfo,
+    /// Mint a single-use Siding spawn token.
+    RoadbedSidingSpawn {
+        /// Human-readable label for the spawned task.
+        label: String,
+        /// Optional synthetic frame clock rate (`30`, `60`, or `120`).
+        target_hz: Option<u32>,
+        /// Mute audio for the spawned window by default.
+        muted: bool,
+        /// Optional token TTL in seconds.
+        ttl_secs: Option<u64>,
+    },
+    /// List windows currently tracked on the offscreen Siding workspace.
+    RoadbedSidingList,
+    /// Query the currently active anchored drawer.
+    RoadbedDrawerStatus,
 }
 
 /// Reply from niri to client.
@@ -165,6 +183,14 @@ pub enum Response {
     OverviewState(Overview),
     /// Information about screencasts.
     Casts(Vec<Cast>),
+    /// Roadbed runtime metadata and feature status.
+    RoadbedInfo(roadbed::RoadbedInfo),
+    /// Minted single-use Siding spawn token.
+    RoadbedSidingToken(roadbed::RoadbedSidingToken),
+    /// List of windows tracked on Siding.
+    RoadbedSidingWindows(Vec<roadbed::RoadbedSidingWindow>),
+    /// Active anchored drawer geometry.
+    RoadbedDrawerStatus(roadbed::RoadbedDrawerStatus),
 }
 
 /// Overview information.

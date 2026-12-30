@@ -3482,6 +3482,19 @@ impl State {
         if ButtonState::Pressed == button_state {
             self.niri.cancel_interrupted_release_binds();
 
+            // Non-swallowing click-outside dismissal for anchored Lamproom drawers.
+            let loc = pointer.current_location();
+            let px = loc.x.round() as i32;
+            let py = loc.y.round() as i32;
+            let outcome = self.niri.roadbed.drawers.on_pointer_press(px, py);
+            if let Some(drawer_id) = outcome.dismissed_drawer {
+                if let Some(surf) = self.niri.roadbed.drawer_surfaces.get(&drawer_id) {
+                    if smithay::reexports::wayland_server::Resource::is_alive(surf) {
+                        surf.click_outside(px, py, button_code);
+                    }
+                }
+            }
+
             let mut is_mru_open = false;
             if let Some(mru_output) = self.niri.window_mru_ui.output() {
                 is_mru_open = true;

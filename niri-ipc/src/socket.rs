@@ -24,17 +24,20 @@ pub struct Socket {
 }
 
 impl Socket {
-    /// Connects to the default niri IPC socket.
+    /// Connects to the default compositor IPC socket.
     ///
-    /// This is equivalent to calling [`Self::connect_to`] with the path taken from the
-    /// [`SOCKET_PATH_ENV`] environment variable.
+    /// Checks [`ROADBED_SOCKET_PATH_ENV`] first, then falls back to [`SOCKET_PATH_ENV`].
     pub fn connect() -> io::Result<Self> {
-        let socket_path = env::var_os(SOCKET_PATH_ENV).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("{SOCKET_PATH_ENV} is not set, are you running this within niri?"),
-            )
-        })?;
+        let socket_path = env::var_os(ROADBED_SOCKET_PATH_ENV)
+            .or_else(|| env::var_os(SOCKET_PATH_ENV))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "neither {ROADBED_SOCKET_PATH_ENV} nor {SOCKET_PATH_ENV} is set; are you running inside roadbed or niri?"
+                    ),
+                )
+            })?;
         Self::connect_to(socket_path)
     }
 

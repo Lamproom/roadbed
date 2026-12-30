@@ -29,12 +29,7 @@ impl ServiceChannel {
         }
 
         let (sock1, sock2) = UnixStream::pair().unwrap();
-        let client = NewClient {
-            client: sock2,
-            restricted: false,
-            // FIXME: maybe you can get the PID from D-Bus somehow?
-            credentials_unknown: true,
-        };
+        let client = NewClient::public(sock2, false, true);
         if let Err(err) = self.to_niri.send(client) {
             warn!("error sending message to niri: {err:?}");
             return Err(fdo::Error::Failed("internal error".to_owned()));

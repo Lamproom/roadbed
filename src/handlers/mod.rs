@@ -669,6 +669,11 @@ impl SecurityContextHandler for State {
                     client,
                     restricted: true,
                     credentials_unknown: false,
+                    via_shell_socket: false,
+                    peer_uid: 0,
+                    peer_pid: 0,
+                    peer_exe_name: None,
+                    has_security_context: true,
                 });
             })
             .unwrap();
@@ -973,7 +978,27 @@ impl XdgActivationHandler for State {
         surface: WlSurface,
     ) {
         if token_data.timestamp.elapsed() < XDG_ACTIVATION_TOKEN_TIMEOUT {
+            let active_is_siding = self.niri.roadbed.viewing_siding
+                || self
+                    .niri
+                    .layout
+                    .active_workspace()
+                    .and_then(|ws| ws.name())
+                    .is_some_and(|n| n == &self.niri.roadbed.siding.workspace_name);
             if let Some((mapped, _)) = self.niri.layout.find_window_and_output_mut(&surface) {
+                let wid = mapped.id().get();
+                if self
+                    .niri
+                    .roadbed
+                    .siding
+                    .check_focus_request(wid, active_is_siding)
+                    == roadbed_siding::FocusDecision::BlockSidingSteal
+                {
+                    mapped.set_urgent(true);
+                    self.niri.queue_redraw_all();
+                    self.niri.activation_state.remove_token(&token);
+                    return;
+                }
                 let window = mapped.window.clone();
                 match mapped.rules().on_xdg_activate {
                     Some(niri_config::OnXdgActivate::Ignore) => {}

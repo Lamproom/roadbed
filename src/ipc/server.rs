@@ -460,6 +460,106 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
             let casts = state.casts.casts.values().cloned().collect();
             Response::Casts(casts)
         }
+        Request::RoadbedInfo => {
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                let info = niri_ipc::roadbed::RoadbedInfo {
+                    version: version(),
+                    base_niri: String::from("26.12"),
+                    shell_socket: state
+                        .niri
+                        .roadbed
+                        .shell_socket_path
+                        .as_ref()
+                        .map(|p| p.display().to_string()),
+                    siding_workspace: state.niri.roadbed.siding.workspace_name.clone(),
+                    active_profile: state.niri.roadbed.active_profile.clone(),
+                    active_drawer: state.niri.roadbed.drawers.active_drawer().map(str::to_owned),
+                    trust_active: false,
+                    blocked_focus_steals: state.niri.roadbed.siding.blocked_steals(),
+                };
+                let _ = tx.send_blocking(info);
+            });
+            let info = rx
+                .recv()
+                .await
+                .map_err(|_| String::from("error reading Roadbed info"))?;
+            Response::RoadbedInfo(info)
+        }
+        Request::RoadbedSidingSpawn {
+            label,
+            target_hz,
+            muted,
+            ttl_secs,
+        } => {
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                let tok = state
+                    .niri
+                    .roadbed
+                    .siding
+                    .issue_token(label, target_hz, muted, ttl_secs);
+                let _ = tx.send_blocking(niri_ipc::roadbed::RoadbedSidingToken {
+                    value: tok.value,
+                    label: tok.label,
+                    target_hz: tok.target_hz,
+                    muted: tok.muted,
+                    expires_unix_secs: tok.expires_unix_secs,
+                });
+            });
+            let tok = rx
+                .recv()
+                .await
+                .map_err(|_| String::from("error issuing Siding token"))?;
+            Response::RoadbedSidingToken(tok)
+        }
+        Request::RoadbedSidingList => {
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                let wins = state
+                    .niri
+                    .roadbed
+                    .siding
+                    .windows()
+                    .into_iter()
+                    .map(|w| niri_ipc::roadbed::RoadbedSidingWindow {
+                        window_id: w.window_id,
+                        label: w.label,
+                        app_id: w.app_id,
+                        title: w.title,
+                        real_pid: w.real_pid,
+                        target_hz: w.target_hz,
+                        muted: w.muted,
+                        frame_seq: w.frame_seq,
+                    })
+                    .collect();
+                let _ = tx.send_blocking(wins);
+            });
+            let wins = rx
+                .recv()
+                .await
+                .map_err(|_| String::from("error listing Siding windows"))?;
+            Response::RoadbedSidingWindows(wins)
+        }
+        Request::RoadbedDrawerStatus => {
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                let rect = state.niri.roadbed.drawers.active_rect();
+                let status = niri_ipc::roadbed::RoadbedDrawerStatus {
+                    active_drawer: state.niri.roadbed.drawers.active_drawer().map(str::to_owned),
+                    x: rect.map(|r| r.x),
+                    y: rect.map(|r| r.y),
+                    width: rect.map(|r| r.width),
+                    height: rect.map(|r| r.height),
+                };
+                let _ = tx.send_blocking(status);
+            });
+            let status = rx
+                .recv()
+                .await
+                .map_err(|_| String::from("error reading drawer status"))?;
+            Response::RoadbedDrawerStatus(status)
+        }
     };
 
     Ok(response)

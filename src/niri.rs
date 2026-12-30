@@ -490,6 +490,9 @@ pub struct Niri {
     pub ipc_server: Option<IpcServer>,
     pub ipc_outputs_changed: bool,
 
+    pub roadbed_protocols: crate::protocols::roadbed::RoadbedProtocolsState,
+    pub roadbed: crate::roadbed::RoadbedState,
+
     pub satellite: Option<Satellite>,
 
     #[cfg(feature = "xdp-gnome-screencast")]
@@ -2849,6 +2852,8 @@ impl Niri {
         let xx_hotkey_state =
             XxHotkeyManagerState::new::<State, _>(&display_handle, client_is_unrestricted);
 
+        let roadbed_protocols = crate::protocols::roadbed::RoadbedProtocolsState::new(&display_handle);
+
         #[cfg(test)]
         let single_pixel_buffer_state = SinglePixelBufferState::new::<State>(&display_handle);
 
@@ -2957,11 +2962,11 @@ impl Niri {
             let socket_name = socket_source.socket_name().to_os_string();
             event_loop
                 .insert_source(socket_source, move |client, _, state| {
-                    state.niri.insert_client(NewClient {
+                    state.niri.insert_client(NewClient::public(
                         client,
-                        restricted: false,
-                        credentials_unknown: false,
-                    });
+                        false,
+                        false,
+                    ));
                 })
                 .unwrap();
 
@@ -2972,11 +2977,11 @@ impl Niri {
                 Ok(restricted) => {
                     event_loop
                         .insert_source(restricted, move |client, _, state| {
-                            state.niri.insert_client(NewClient {
+                            state.niri.insert_client(NewClient::public(
                                 client,
-                                restricted: true,
-                                credentials_unknown: false,
-                            });
+                                true,
+                                false,
+                            ));
                         })
                         .unwrap();
                 }
@@ -2985,6 +2990,67 @@ impl Niri {
 
             socket_name
         });
+
+        let shell_socket_path = if create_wayland_socket {
+            match env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
+                Some(dir) if dir.is_absolute() => {
+                    let path = dir.join(roadbed_proto::security::SHELL_SOCKET_NAME);
+                    match roadbed_proto::security::bind_privileged_socket(&path) {
+                        Ok(listener) => {
+                            let source = Generic::new(listener, Interest::READ, Mode::Level);
+                            event_loop
+                                .insert_source(source, |_, socket, state| {
+                                    loop {
+                                        match socket.accept() {
+                                            Ok((client, _)) => {
+                                                state.niri.insert_shell_client(client);
+                                            }
+                                            Err(err)
+                                                if err.kind() == std::io::ErrorKind::WouldBlock =>
+                                            {
+                                                break;
+                                            }
+                                            Err(err) => {
+                                                warn!("error accepting shell socket client: {err:?}");
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Ok(PostAction::Continue)
+                                })
+                                .unwrap();
+                            info!("privileged shell socket listening on: {}", path.display());
+                            Some(path)
+                        }
+                        Err(err) => {
+                            warn!("error binding privileged shell socket {}: {err:?}", path.display());
+                            None
+                        }
+                    }
+                }
+                _ => {
+                    warn!("$XDG_RUNTIME_DIR is unset or relative; skipping roadbed-shell.sock");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let roadbed =
+            crate::roadbed::RoadbedState::from_config(&config_.roadbed, shell_socket_path);
+
+        // Synthetic frame-callback timer for offscreen Siding windows so Godot,
+        // games, and browsers keep running without --disable-vsync.
+        event_loop
+            .insert_source(
+                Timer::from_duration(Duration::from_millis(16)),
+                |_, _, state| {
+                    let next = state.niri.send_roadbed_siding_frames();
+                    TimeoutAction::ToDuration(next)
+                },
+            )
+            .unwrap();
 
         let ipc_server = match IpcServer::start(&event_loop, socket_name.as_deref()) {
             Ok(server) => Some(server),
@@ -3185,6 +3251,9 @@ impl Niri {
             ipc_server,
             ipc_outputs_changed: false,
 
+            roadbed_protocols,
+            roadbed,
+
             satellite: None,
 
             #[cfg(feature = "xdp-gnome-screencast")]
@@ -3204,6 +3273,11 @@ impl Niri {
             client,
             restricted,
             credentials_unknown,
+            via_shell_socket,
+            peer_uid,
+            peer_pid,
+            peer_exe_name,
+            has_security_context,
         } = client;
 
         let config = self.config.borrow();
@@ -3213,12 +3287,92 @@ impl Niri {
             primary_selection_disabled: config.clipboard.disable_primary,
             restricted,
             credentials_unknown,
+            via_shell_socket,
+            peer_uid,
+            peer_pid,
+            peer_exe_name,
+            has_security_context,
             xx_hotkey_serial: Default::default(),
         });
 
         if let Err(err) = self.display_handle.insert_client(client, data) {
             warn!("error inserting client: {err}");
         }
+    }
+
+    pub fn insert_shell_client(&mut self, client: UnixStream) {
+        use std::os::fd::AsFd;
+
+        let creds = match roadbed_proto::security::PeerCredentials::from_fd(client.as_fd()) {
+            Ok(c) => c,
+            Err(err) => {
+                warn!("dropping roadbed-shell.sock client without SO_PEERCRED: {err:?}");
+                return;
+            }
+        };
+        let euid = roadbed_proto::security::current_euid();
+        if creds.uid != euid {
+            warn!(
+                "dropping cross-UID roadbed-shell.sock client: peer uid={} expected={euid}",
+                creds.uid
+            );
+            return;
+        }
+        self.insert_client(NewClient {
+            client,
+            restricted: false,
+            credentials_unknown: false,
+            via_shell_socket: true,
+            peer_uid: creds.uid,
+            peer_pid: creds.pid,
+            peer_exe_name: creds.exe_name,
+            has_security_context: false,
+        });
+    }
+
+    pub fn send_roadbed_siding_frames(&mut self) -> Duration {
+        self.roadbed.prune_dead_drawers();
+        if !self.roadbed.siding.enabled {
+            return Duration::from_secs(1);
+        }
+        let due = self.roadbed.siding.due_frame_ticks(Instant::now());
+        if due.is_empty() {
+            return self.roadbed.siding.next_timer_interval();
+        }
+        let output = Output::new(
+            String::new(),
+            PhysicalProperties {
+                size: Size::from((0, 0)),
+                subpixel: Subpixel::Unknown,
+                make: String::new(),
+                model: String::new(),
+                serial_number: String::new(),
+            },
+        );
+        let frame_callback_time = get_monotonic_time();
+        let due_map: HashMap<u64, (u64, u32)> = due
+            .into_iter()
+            .map(|(wid, seq, hz)| (wid, (seq, hz)))
+            .collect();
+
+        self.layout.with_windows_mut(|mapped, _| {
+            let wid = mapped.id().get();
+            if let Some(&(seq, hz)) = due_map.get(&wid) {
+                mapped.send_frame(
+                    &output,
+                    frame_callback_time,
+                    Some(Duration::ZERO),
+                    |_, _| None,
+                );
+                if let Some(handle) = self.roadbed.siding_handles.get(&wid) {
+                    if handle.is_alive() {
+                        handle.frame_tick(seq as u32, hz);
+                    }
+                }
+            }
+        });
+
+        self.roadbed.siding.next_timer_interval()
     }
 
     #[cfg(feature = "dbus")]
@@ -8106,6 +8260,26 @@ pub struct NewClient {
     pub client: UnixStream,
     pub restricted: bool,
     pub credentials_unknown: bool,
+    pub via_shell_socket: bool,
+    pub peer_uid: u32,
+    pub peer_pid: i32,
+    pub peer_exe_name: Option<String>,
+    pub has_security_context: bool,
+}
+
+impl NewClient {
+    pub fn public(client: UnixStream, restricted: bool, credentials_unknown: bool) -> Self {
+        Self {
+            client,
+            restricted,
+            credentials_unknown,
+            via_shell_socket: false,
+            peer_uid: 0,
+            peer_pid: 0,
+            peer_exe_name: None,
+            has_security_context: restricted,
+        }
+    }
 }
 
 pub struct ClientState {
@@ -8116,6 +8290,16 @@ pub struct ClientState {
     pub restricted: bool,
     /// We cannot retrieve this client's socket credentials.
     pub credentials_unknown: bool,
+    /// Whether this client connected via the `0600` `roadbed-shell.sock`.
+    pub via_shell_socket: bool,
+    /// Kernel-verified UID from `SO_PEERCRED` (when accepted on `roadbed-shell.sock`).
+    pub peer_uid: u32,
+    /// Kernel-verified PID from `SO_PEERCRED` (when accepted on `roadbed-shell.sock`).
+    pub peer_pid: i32,
+    /// Peer executable basename read from `/proc/<pid>/exe`.
+    pub peer_exe_name: Option<String>,
+    /// Whether this client was created via `wp_security_context_v1` or the restricted socket.
+    pub has_security_context: bool,
     /// Serial and deadline for xdg-activation tokens minting from xx-hotkey.
     pub xx_hotkey_serial: Mutex<Option<(Serial, Instant)>>,
 }

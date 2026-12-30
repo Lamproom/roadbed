@@ -27,7 +27,7 @@ use niri::utils::spawning::{
 };
 use niri::utils::{cause_panic, version, watcher, xwayland, IS_SYSTEMD_SERVICE};
 use niri_config::{Config, ConfigPath};
-use niri_ipc::socket::{ROADBED_SOCKET_PATH_ENV, SOCKET_PATH_ENV};
+use niri_ipc::socket::{ROADBED_SHELL_SOCKET_ENV, ROADBED_SOCKET_PATH_ENV, SOCKET_PATH_ENV};
 use sd_notify::NotifyState;
 use smithay::reexports::wayland_server::Display;
 use tracing_subscriber::EnvFilter;
@@ -226,6 +226,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         env::set_var(SOCKET_PATH_ENV, socket_path);
         info!("IPC listening on: {}", socket_path.to_string_lossy());
     }
+    if let Some(shell_sock) = &state.niri.roadbed.shell_socket_path {
+        env::set_var(ROADBED_SHELL_SOCKET_ENV, shell_sock);
+    }
 
     // Setup xwayland-satellite integration.
     xwayland::satellite::setup(&mut state);
@@ -311,6 +314,7 @@ fn import_environment() {
         "XDG_CURRENT_DESKTOP",
         "XDG_SESSION_TYPE",
         ROADBED_SOCKET_PATH_ENV,
+        ROADBED_SHELL_SOCKET_ENV,
         SOCKET_PATH_ENV,
     ]
     .join(" ");
