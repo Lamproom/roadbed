@@ -748,7 +748,7 @@ impl State {
                     this.niri.cancel_interrupted_release_binds();
                 }
 
-                let is_locked = this.niri.is_locked();
+                let is_locked = this.niri.is_locked() || this.niri.roadbed.trust.is_active();
                 let is_in_screenshot = this.niri.screenshot_ui.is_open();
                 let res = {
                     let config = this.niri.config.borrow();
@@ -889,7 +889,7 @@ impl State {
         let allowed_during_screenshot = bind_allowed_during_screenshot(&bind, pressed);
 
         // Check this first so that it doesn't trigger the cooldown.
-        if self.niri.is_locked() && !allowed_when_locked {
+        if (self.niri.is_locked() || self.niri.roadbed.trust.is_active()) && !allowed_when_locked {
             return;
         }
         if self.niri.screenshot_ui.is_open() && !allowed_during_screenshot {
@@ -960,7 +960,9 @@ impl State {
     }
 
     pub fn do_action(&mut self, action: Action, allow_when_locked: bool, time: InputTime) {
-        if self.niri.is_locked() && !(allow_when_locked || allowed_when_locked(&action)) {
+        if (self.niri.is_locked() || self.niri.roadbed.trust.is_active())
+            && !(allow_when_locked || allowed_when_locked(&action))
+        {
             return;
         }
 
@@ -3490,7 +3492,7 @@ impl State {
             if let Some(drawer_id) = outcome.dismissed_drawer {
                 if let Some(surf) = self.niri.roadbed.drawer_surfaces.get(&drawer_id) {
                     if smithay::reexports::wayland_server::Resource::is_alive(surf) {
-                        surf.click_outside(px, py, button_code);
+                        surf.click_outside(outcome.local_x, outcome.local_y, button_code);
                     }
                 }
             }
@@ -3536,7 +3538,7 @@ impl State {
                     self.niri.suppressed_buttons.insert(button_code);
                     if should_record_release_bind(
                         &bind,
-                        self.niri.is_locked(),
+                        self.niri.is_locked() || self.niri.roadbed.trust.is_active(),
                         self.niri.screenshot_ui.is_open(),
                         &self.niri.bind_cooldown_timers,
                     ) {
@@ -3589,6 +3591,7 @@ impl State {
                 && !pointer.is_grabbed()
                 && mod_down
                 && !self.niri.is_locked()
+                && !self.niri.roadbed.trust.is_active()
                 && !self.niri.screenshot_ui.is_open()
             {
                 let output_ws = if is_overview_open {
@@ -4611,7 +4614,7 @@ impl State {
                             self.niri.suppressed_buttons.insert(button);
                             if should_record_release_bind(
                                 &bind,
-                                self.niri.is_locked(),
+                                self.niri.is_locked() || self.niri.roadbed.trust.is_active(),
                                 self.niri.screenshot_ui.is_open(),
                                 &self.niri.bind_cooldown_timers,
                             ) {
@@ -4652,7 +4655,7 @@ impl State {
             return;
         }
 
-        if !self.niri.is_locked() {
+        if !self.niri.is_locked() && !self.niri.roadbed.trust.is_active() {
             if event.fingers() == 3 {
                 self.niri.gesture_swipe_3f_cumulative = Some((0., 0.));
 

@@ -469,8 +469,7 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
                     shell_socket: state
                         .niri
                         .roadbed
-                        .shell_socket_path
-                        .as_ref()
+                        .shell_socket_path()
                         .map(|p| p.display().to_string()),
                     siding_workspace: state.niri.roadbed.siding.workspace_name.clone(),
                     active_profile: state.niri.roadbed.tracks.profile().to_owned(),
@@ -610,8 +609,6 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
                 let status = niri_ipc::roadbed::RoadbedTrustStatus {
                     active: active.is_some(),
                     client_bin: active.map(|s| s.client_bin.clone()),
-                    reason: active.map(|s| s.reason.clone()),
-                    nonce: active.map(|s| s.nonce.clone()),
                     blocked_synthetic_inputs: state.niri.roadbed.trust.blocked_synthetic_inputs(),
                 };
                 let _ = tx.send_blocking(status);
@@ -736,11 +733,19 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
             Response::RoadbedPbpState(st)
         }
         Request::RoadbedPbpSetMode { mode } => {
+            let parsed = roadbed_pbp::TopologyMode::parse(&mode);
+            if parsed != roadbed_pbp::TopologyMode::Dual {
+                return Err(String::from(
+                    "PBP virtual spanning modes are not implemented in v0.1.0; only dual mode is supported",
+                ));
+            }
             let (tx, rx) = async_channel::bounded(1);
             ctx.event_loop.insert_idle(move |state| {
-                let parsed = roadbed_pbp::TopologyMode::parse(&mode);
-                state.niri.roadbed.pbp.set_mode(parsed);
-                state.niri.queue_redraw_all();
+                state
+                    .niri
+                    .roadbed
+                    .pbp
+                    .set_mode(roadbed_pbp::TopologyMode::Dual);
                 let pbp = &state.niri.roadbed.pbp;
                 let _ = tx.send_blocking(niri_ipc::roadbed::RoadbedPbpState {
                     mode: pbp.mode.as_str().to_owned(),
@@ -800,7 +805,7 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
             ctx.event_loop.insert_idle(move |state| {
                 let fx = &state.niri.roadbed.fx;
                 let _ = tx.send_blocking(niri_ipc::roadbed::RoadbedFxStatus {
-                    enabled: fx.enabled,
+                    enabled: false,
                     animation_node_count: roadbed_fx::AnimNode::CHILD_COUNT,
                     rounding_power: fx.rounding_power,
                     ignore_alpha: fx.ignore_alpha,

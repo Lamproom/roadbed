@@ -1,4 +1,6 @@
 /target
 /result
+/.yard-out
+/.yard-cargo
 
 .idea

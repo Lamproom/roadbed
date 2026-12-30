@@ -226,7 +226,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         env::set_var(SOCKET_PATH_ENV, socket_path);
         info!("IPC listening on: {}", socket_path.to_string_lossy());
     }
-    if let Some(shell_sock) = &state.niri.roadbed.shell_socket_path {
+    if let Some(shell_sock) = state.niri.roadbed.shell_socket_path() {
         env::set_var(ROADBED_SHELL_SOCKET_ENV, shell_sock);
     }
 

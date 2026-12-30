@@ -1,24 +1,46 @@
 //! Roadbed runtime state aggregating all Lamproom subsystem engines.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::Path;
+use std::sync::Mutex;
 
 use niri_config::Roadbed as RoadbedConfig;
+use ordered_float::NotNan;
+use pangocairo::cairo::{self, ImageSurface};
+use pangocairo::pango::FontDescription;
 use roadbed_fx::FxEngine;
 use roadbed_oled::OledCareEngine;
 use roadbed_pbp::{PbpEngine, TopologyMode};
+use roadbed_proto::security::PrivilegedSocketGuard;
 use roadbed_proto::server::attention::zlr_attention_surface_v1::ZlrAttentionSurfaceV1;
 use roadbed_proto::server::drawer::zlr_drawer_surface_v1::ZlrDrawerSurfaceV1;
 use roadbed_proto::server::siding::zlr_siding_window_v1::ZlrSidingWindowV1;
 use roadbed_siding::{DrawerCoordinator, SidingEngine};
 use roadbed_tracks::TrackRegistry;
 use roadbed_trust::{PrivacyEngine, RedactionMode, TrustEngine};
+use smithay::backend::renderer::element::Kind;
+use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
+use smithay::reexports::gbm::Format as Fourcc;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Resource as _;
+use smithay::utils::{Point, Transform};
+
+use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
+use crate::render_helpers::renderer::NiriRenderer;
+use crate::render_helpers::texture::{TextureBuffer, TextureRenderElement};
+
+/// Per-`wl_surface` privacy override that persists before mapping and across unmap/remap.
+#[derive(Default)]
+pub struct RoadbedSurfacePrivacy(pub Mutex<Option<RedactionMode>>);
+
+/// Cached compositor-drawn anti-spoof nonce badge for the active Trusted Attention surface.
+type TrustBadgeCache = Option<(String, NotNan<f64>, TextureBuffer<GlesTexture>)>;
 
 /// Live compositor state owned by `Niri` for Roadbed extensions.
 pub struct RoadbedState {
-    /// Path to the `0600` privileged shell Wayland socket, when created.
-    pub shell_socket_path: Option<PathBuf>,
+    /// Exclusive lock + inode-checked guard for the `0600` privileged shell Wayland socket.
+    pub shell_socket_guard: Option<PrivilegedSocketGuard>,
     /// Offscreen Siding workspace engine, token table, and synthetic frame pacer.
     pub siding: SidingEngine,
     /// Single-drawer mutex and non-swallowing click-outside coordinator.
@@ -33,7 +55,7 @@ pub struct RoadbedState {
     pub pbp: PbpEngine,
     /// Project/Waybill-bound Track registry and session profile orchestration.
     pub tracks: TrackRegistry,
-    /// Hyprland-parity hierarchical animation tree, focus choreography, and shader settings.
+    /// Phase 2 scaffolding for Hyprland-parity hierarchical motion and shaders (disabled in v0.1.0).
     pub fx: FxEngine,
     /// Bound `zlr_drawer_surface_v1` handles keyed by suite drawer id.
     pub drawer_surfaces: HashMap<String, ZlrDrawerSurfaceV1>,
@@ -41,6 +63,10 @@ pub struct RoadbedState {
     pub siding_handles: HashMap<u64, ZlrSidingWindowV1>,
     /// Bound `zlr_attention_surface_v1` handles keyed by protocol surface id.
     pub attention_surfaces: HashMap<u64, ZlrAttentionSurfaceV1>,
+    /// Wayland surfaces backing active/pending Trusted Attention objects.
+    pub attention_wl_surfaces: HashMap<u64, WlSurface>,
+    /// Cached `pangocairo` texture for the compositor-drawn anti-spoof nonce badge.
+    trust_badge_cache: RefCell<TrustBadgeCache>,
     /// Next numeric surface id assigned to a Trusted Attention surface.
     pub next_attention_id: u64,
     /// Whether the compositor is currently viewing the Siding workspace.
@@ -48,9 +74,12 @@ pub struct RoadbedState {
 }
 
 impl RoadbedState {
-    pub fn from_config(cfg: &RoadbedConfig, shell_socket_path: Option<PathBuf>) -> Self {
+    pub fn from_config(
+        cfg: &RoadbedConfig,
+        shell_socket_guard: Option<PrivilegedSocketGuard>,
+    ) -> Self {
         Self {
-            shell_socket_path,
+            shell_socket_guard,
             siding: SidingEngine::new(
                 cfg.siding.enabled,
                 cfg.siding.workspace_name.clone(),
@@ -85,7 +114,7 @@ impl RoadbedState {
             ),
             tracks: TrackRegistry::new(cfg.tracks.enabled, &cfg.tracks.default_profile),
             fx: FxEngine::new(
-                cfg.fx.enabled,
+                false,
                 cfg.fx.rounding_power,
                 cfg.fx.ignore_alpha,
                 cfg.fx.shadow_ignore_window,
@@ -95,9 +124,15 @@ impl RoadbedState {
             drawer_surfaces: HashMap::new(),
             siding_handles: HashMap::new(),
             attention_surfaces: HashMap::new(),
+            attention_wl_surfaces: HashMap::new(),
+            trust_badge_cache: RefCell::new(None),
             next_attention_id: 1,
             viewing_siding: false,
         }
+    }
+
+    pub fn shell_socket_path(&self) -> Option<&Path> {
+        self.shell_socket_guard.as_ref().map(|g| g.path())
     }
 
     pub fn update_config(&mut self, cfg: &RoadbedConfig) {
@@ -119,10 +154,11 @@ impl RoadbedState {
             .set_micro_shift(cfg.oled.micro_shift_px, cfg.oled.shift_interval_secs);
         self.oled.keep_dp_link_on_blank = cfg.oled.keep_dp_link_on_blank;
         self.pbp.enabled = cfg.pbp.enabled;
-        self.pbp.set_mode(TopologyMode::parse(&cfg.pbp.mode));
+        self.pbp.set_mode(TopologyMode::Dual);
         self.tracks.enabled = cfg.tracks.enabled;
-        self.fx.enabled = cfg.fx.enabled;
-        self.fx.tree.enabled = cfg.fx.enabled;
+        // Phase 2 scaffolding stays disabled in v0.1.0 until GLES hooks land.
+        self.fx.enabled = false;
+        self.fx.tree.enabled = false;
         self.fx.rounding_power = cfg.fx.rounding_power.clamp(1.0, 10.0);
         self.fx.ignore_alpha = cfg.fx.ignore_alpha.clamp(0.0, 1.0);
         self.fx.shadow_ignore_window = cfg.fx.shadow_ignore_window;
@@ -149,8 +185,47 @@ impl RoadbedState {
         }
     }
 
+    /// Returns the live `WlSurface` holding Trusted Attention, if any.
+    pub fn active_trust_surface(&self) -> Option<WlSurface> {
+        let session = self.trust.active_session()?;
+        let surf = self.attention_wl_surfaces.get(&session.surface_id)?;
+        surf.is_alive().then(|| surf.clone())
+    }
+
+    /// Invalidates the cached nonce badge texture when a Trust session ends.
+    pub fn clear_trust_badge(&self) {
+        *self.trust_badge_cache.borrow_mut() = None;
+    }
+
+    /// Renders a compositor-owned anti-spoof badge showing the session nonce.
+    pub fn render_trust_badge(
+        &self,
+        renderer: &mut impl NiriRenderer,
+        scale: f64,
+        loc: Point<f64, smithay::utils::Logical>,
+    ) -> Option<PrimaryGpuTextureRenderElement> {
+        let session = self.trust.active_session()?;
+        let scale_key = NotNan::new(scale).ok()?;
+        let label = format!("TRUSTED INPUT  |  NONCE {}", session.nonce.to_uppercase());
+        let mut cache = self.trust_badge_cache.borrow_mut();
+        let needs_rebuild = !matches!(
+            cache.as_ref(),
+            Some((cached_label, cached_scale, _))
+                if cached_label == &label && *cached_scale == scale_key
+        );
+        if needs_rebuild {
+            let buf = render_nonce_badge_buffer(renderer.as_gles_renderer(), &label, scale)?;
+            *cache = Some((label, scale_key, buf));
+        }
+        let buf = cache.as_ref().map(|(_, _, b)| b.clone())?;
+        let elem =
+            TextureRenderElement::from_texture_buffer(buf, loc, 1., None, None, Kind::Unspecified);
+        Some(PrimaryGpuTextureRenderElement(elem))
+    }
+
     /// Prunes dead Wayland handles for drawers, siding windows, and attention surfaces.
-    pub fn prune_dead_drawers(&mut self) {
+    /// Returns true if an active Trusted Attention session ended due to disconnect/destroy.
+    pub fn prune_dead_drawers(&mut self) -> bool {
         let active_dead = self
             .drawers
             .active_drawer()
@@ -161,31 +236,92 @@ impl RoadbedState {
                 self.drawers.close_drawer(&id);
             }
         }
+        let mut trust_ended = false;
         let trust_dead = self
             .trust
             .active_session()
-            .and_then(|s| {
-                self.attention_surfaces
+            .map(|s| {
+                let handle_dead = self
+                    .attention_surfaces
                     .get(&s.surface_id)
-                    .map(|h| !h.is_alive())
+                    .is_none_or(|h| !h.is_alive());
+                let wl_dead = self
+                    .attention_wl_surfaces
+                    .get(&s.surface_id)
+                    .is_none_or(|w| !w.is_alive());
+                handle_dead || wl_dead
             })
             .unwrap_or(false);
         if trust_dead {
             if let Some(sid) = self.trust.active_session().map(|s| s.surface_id) {
-                self.trust.end_session(sid);
+                trust_ended = self.trust.end_session(sid);
+                self.clear_trust_badge();
             }
         }
         self.drawer_surfaces.retain(|_, surf| surf.is_alive());
         self.siding_handles.retain(|_, handle| handle.is_alive());
         self.attention_surfaces
             .retain(|_, handle| handle.is_alive());
+        self.attention_wl_surfaces.retain(|_, surf| surf.is_alive());
+        trust_ended
     }
 }
 
-impl Drop for RoadbedState {
-    fn drop(&mut self) {
-        if let Some(path) = self.shell_socket_path.take() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
+fn render_nonce_badge_buffer(
+    renderer: &mut GlesRenderer,
+    label: &str,
+    scale: f64,
+) -> Option<TextureBuffer<GlesTexture>> {
+    let mut font = FontDescription::from_string("monospace bold 12px");
+    font.set_absolute_size(12.0 * scale * pangocairo::pango::SCALE as f64);
+
+    let dummy = ImageSurface::create(cairo::Format::ARgb32, 1, 1).ok()?;
+    let cr = cairo::Context::new(&dummy).ok()?;
+    let layout = pangocairo::functions::create_layout(&cr);
+    layout.set_font_description(Some(&font));
+    layout.set_text(label);
+    let (tw, th) = layout.pixel_size();
+    let pad_x = (12.0 * scale).round() as i32;
+    let pad_y = (6.0 * scale).round() as i32;
+    let width = (tw + pad_x * 2).max(1);
+    let height = (th + pad_y * 2).max(1);
+
+    let surface = ImageSurface::create(cairo::Format::ARgb32, width, height).ok()?;
+    let cr = cairo::Context::new(&surface).ok()?;
+    // Nord Polar Night background + Frost cyan border matching Signal Box branding.
+    cr.set_source_rgba(0.180, 0.204, 0.251, 0.96);
+    cr.rectangle(0.0, 0.0, f64::from(width), f64::from(height));
+    let _ = cr.fill();
+
+    let border = (2.0 * scale).max(1.0);
+    cr.set_source_rgba(0.533, 0.753, 0.816, 1.0);
+    cr.set_line_width(border);
+    cr.rectangle(
+        border / 2.0,
+        border / 2.0,
+        f64::from(width) - border,
+        f64::from(height) - border,
+    );
+    let _ = cr.stroke();
+
+    cr.set_source_rgba(0.925, 0.937, 0.957, 1.0);
+    cr.move_to(f64::from(pad_x), f64::from(pad_y));
+    let layout = pangocairo::functions::create_layout(&cr);
+    layout.set_font_description(Some(&font));
+    layout.set_text(label);
+    pangocairo::functions::show_layout(&cr, &layout);
+    drop(cr);
+
+    let data = surface.take_data().ok()?;
+    TextureBuffer::from_memory(
+        renderer,
+        &data,
+        Fourcc::Argb8888,
+        (width, height),
+        false,
+        scale,
+        Transform::Normal,
+        Vec::new(),
+    )
+    .ok()
 }

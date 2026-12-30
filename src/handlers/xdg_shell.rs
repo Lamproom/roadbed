@@ -924,6 +924,8 @@ impl XdgShellHandler for State {
         let was_active = active_window == Some(&window);
 
         self.niri.window_mru_ui.remove_window(id);
+        self.niri.roadbed.siding.remove_window(id.get());
+        self.niri.roadbed.siding_handles.remove(&id.get());
         self.niri.layout.remove_window(&window, transaction.clone());
 
         let surface = surface.wl_surface();
@@ -1481,11 +1483,46 @@ impl State {
             .layout
             .find_window_and_output_mut(toplevel.wl_surface())
         {
-            if mapped.recompute_window_rules(window_rules, self.niri.is_at_startup) {
+            let rules_changed =
+                mapped.recompute_window_rules(window_rules, self.niri.is_at_startup);
+            let app_id = crate::utils::with_toplevel_role(mapped.toplevel(), |role| {
+                role.app_id.clone().unwrap_or_default()
+            });
+            let trust_excluded = self.niri.roadbed.trust.exclude_from_capture
+                && self.niri.roadbed.active_trust_surface().as_ref()
+                    == Some(mapped.toplevel().wl_surface());
+            let mode = if trust_excluded {
+                roadbed_trust::RedactionMode::Omit
+            } else {
+                let surface_override = smithay::wayland::compositor::with_states(
+                    mapped.toplevel().wl_surface(),
+                    |states| {
+                        states
+                            .data_map
+                            .get::<crate::roadbed::RoadbedSurfacePrivacy>()
+                            .and_then(|p| *p.0.lock().unwrap())
+                    },
+                );
+                surface_override.unwrap_or_else(|| {
+                    self.niri
+                        .roadbed
+                        .privacy
+                        .policy_for_window(mapped.id().get(), &app_id)
+                })
+            };
+            let new_block_out = crate::roadbed::RoadbedState::redaction_to_block_out(mode);
+            let prev_block_out = crate::layout::LayoutElement::effective_block_out_from(mapped);
+            mapped.set_roadbed_block_out(new_block_out);
+            let privacy_changed =
+                crate::layout::LayoutElement::effective_block_out_from(mapped) != prev_block_out;
+
+            if rules_changed || privacy_changed {
                 drop(config);
                 let output = output.cloned();
                 let window = mapped.window.clone();
-                self.niri.layout.update_window(&window, None);
+                if rules_changed {
+                    self.niri.layout.update_window(&window, None);
+                }
 
                 if let Some(output) = output {
                     self.niri.queue_redraw(&output);

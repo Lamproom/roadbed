@@ -1,9 +1,8 @@
 //! Offscreen Siding workspaces, synthetic frame pacing, and drawer coordination.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::Read;
-use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -280,39 +279,6 @@ impl SidingEngine {
     }
 }
 
-/// Resolves a real application PID when a Wayland client PID belongs to
-/// `xwayland-satellite` by inspecting child processes and environment markers.
-pub fn resolve_real_pid(client_pid: i32, exe_name_hint: Option<&str>) -> i32 {
-    if client_pid <= 0 {
-        return client_pid;
-    }
-    let is_satellite = exe_name_hint
-        .map(|n| n.contains("xwayland-satellite"))
-        .unwrap_or_else(|| {
-            fs::read_link(format!("/proc/{client_pid}/exe"))
-                .ok()
-                .and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()))
-                .is_some_and(|n| n.contains("xwayland-satellite"))
-        });
-    if !is_satellite {
-        return client_pid;
-    }
-    // Check direct child tasks if available under /proc/<pid>/task/<pid>/children.
-    let children_path = Path::new("/proc")
-        .join(client_pid.to_string())
-        .join("task")
-        .join(client_pid.to_string())
-        .join("children");
-    if let Ok(text) = fs::read_to_string(children_path) {
-        if let Some(first) = text.split_whitespace().next() {
-            if let Ok(child_pid) = first.parse::<i32>() {
-                return child_pid;
-            }
-        }
-    }
-    client_pid
-}
-
 /// Bar edge relative to which a Lamproom drawer anchors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -401,6 +367,8 @@ pub fn compute_drawer_rect(spec: AnchorSpec) -> DrawerRect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClickOutsideAction {
     pub dismissed_drawer: Option<String>,
+    pub local_x: i32,
+    pub local_y: i32,
     pub forward_to_target: bool,
 }
 
@@ -409,18 +377,26 @@ pub struct ClickOutsideAction {
 pub struct DrawerCoordinator {
     active_drawer: Option<String>,
     active_rect: Option<DrawerRect>,
+    active_output_origin: (i32, i32),
     serial: u32,
 }
 
 impl DrawerCoordinator {
-    /// Opens `drawer_id` with `rect`, returning the displaced drawer id if one was open.
-    pub fn open_drawer(&mut self, drawer_id: String, rect: DrawerRect) -> (u32, Option<String>) {
+    /// Opens `drawer_id` with an output-local `rect` on the output at global
+    /// `output_origin`, returning the displaced drawer id if one was open.
+    pub fn open_drawer(
+        &mut self,
+        drawer_id: String,
+        rect: DrawerRect,
+        output_origin: (i32, i32),
+    ) -> (u32, Option<String>) {
         self.serial = self.serial.wrapping_add(1);
         let displaced = self
             .active_drawer
             .replace(drawer_id.clone())
             .filter(|prev| prev != &drawer_id);
         self.active_rect = Some(rect);
+        self.active_output_origin = output_origin;
         (self.serial, displaced)
     }
 
@@ -429,6 +405,7 @@ impl DrawerCoordinator {
         if self.active_drawer.as_deref() == Some(drawer_id) {
             self.active_drawer = None;
             self.active_rect = None;
+            self.active_output_origin = (0, 0);
             true
         } else {
             false
@@ -443,25 +420,39 @@ impl DrawerCoordinator {
         self.active_rect
     }
 
-    /// Dismisses the active drawer if `(x, y)` lies outside its rectangle while
-    /// always allowing the original pointer press to reach the target window.
-    pub fn on_pointer_press(&mut self, x: i32, y: i32) -> ClickOutsideAction {
+    pub fn active_output_origin(&self) -> (i32, i32) {
+        self.active_output_origin
+    }
+
+    /// Dismisses the active drawer if global `(global_x, global_y)` lies outside
+    /// its global rectangle while always forwarding the original pointer press.
+    pub fn on_pointer_press(&mut self, global_x: i32, global_y: i32) -> ClickOutsideAction {
         let Some(rect) = self.active_rect else {
             return ClickOutsideAction {
                 dismissed_drawer: None,
+                local_x: global_x,
+                local_y: global_y,
                 forward_to_target: true,
             };
         };
-        if rect.contains(x, y) {
+        let (ox, oy) = self.active_output_origin;
+        let local_x = global_x - ox;
+        let local_y = global_y - oy;
+        if rect.contains(local_x, local_y) {
             ClickOutsideAction {
                 dismissed_drawer: None,
+                local_x,
+                local_y,
                 forward_to_target: true,
             }
         } else {
             let dismissed = self.active_drawer.take();
             self.active_rect = None;
+            self.active_output_origin = (0, 0);
             ClickOutsideAction {
                 dismissed_drawer: dismissed,
+                local_x,
+                local_y,
                 forward_to_target: true,
             }
         }
@@ -554,19 +545,21 @@ mod tests {
         });
         assert_eq!(rect_a.x, 8);
         assert_eq!(rect_a.y, 42);
-        let (_, displaced) = coord.open_drawer("roundhouse".into(), rect_a);
+        let (_, displaced) = coord.open_drawer("roundhouse".into(), rect_a, (0, 0));
         assert!(displaced.is_none());
 
-        let (_, displaced) = coord.open_drawer("switchyard".into(), rect_a);
+        let (_, displaced) = coord.open_drawer("switchyard".into(), rect_a, (2560, 0));
         assert_eq!(displaced.as_deref(), Some("roundhouse"));
         assert_eq!(coord.active_drawer(), Some("switchyard"));
 
-        let inside = coord.on_pointer_press(rect_a.x + 10, rect_a.y + 10);
+        let inside = coord.on_pointer_press(2560 + rect_a.x + 10, rect_a.y + 10);
         assert!(inside.dismissed_drawer.is_none());
+        assert_eq!(inside.local_x, rect_a.x + 10);
         assert!(inside.forward_to_target);
 
-        let outside = coord.on_pointer_press(2000, 900);
+        let outside = coord.on_pointer_press(2560 + 2000, 900);
         assert_eq!(outside.dismissed_drawer.as_deref(), Some("switchyard"));
+        assert_eq!(outside.local_x, 2000);
         assert!(outside.forward_to_target);
         assert!(coord.active_drawer().is_none());
     }

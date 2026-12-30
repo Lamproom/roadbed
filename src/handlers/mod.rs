@@ -673,6 +673,7 @@ impl SecurityContextHandler for State {
                     peer_uid: 0,
                     peer_pid: 0,
                     peer_exe_name: None,
+                    peer_exe_path: None,
                     has_security_context: true,
                 });
             })
@@ -826,7 +827,17 @@ impl ScreencopyHandler for State {
 
 impl VirtualPointerHandler for State {
     fn process_virtual_pointer_event(&mut self, event: InputEvent<VirtualPointerBackend>) {
-        if self.niri.roadbed_check_synthetic_input("virtual-pointer") {
+        // Always forward device lifecycle and button releases so held buttons never stick.
+        let allow_during_trust = matches!(
+            &event,
+            InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. }
+        ) || matches!(
+            &event,
+            InputEvent::PointerButton { event }
+                if smithay::backend::input::PointerButtonEvent::state(event)
+                    == smithay::backend::input::ButtonState::Released
+        );
+        if !allow_during_trust && self.niri.roadbed_check_synthetic_input("virtual-pointer") {
             return;
         }
         self.process_input_event(event);

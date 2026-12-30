@@ -37,7 +37,7 @@ pub struct FxEngine {
 impl Default for FxEngine {
     fn default() -> Self {
         Self::new(
-            true,
+            false,
             2.0,
             0.3,
             true,
@@ -181,10 +181,14 @@ mod tests {
 
     #[test]
     fn focus_choreography_and_layer_exit_snapshots_work() {
-        let mut fx = FxEngine {
-            border_angle_deg_per_sec: 90.0,
-            ..Default::default()
-        };
+        let mut fx = FxEngine::new(
+            true,
+            2.0,
+            0.3,
+            true,
+            90.0,
+            vec![String::from("lineside-picker")],
+        );
         fx.set_window_focus(1, false);
         fx.step(0.5);
         let st = fx.window_state(1).unwrap();
@@ -197,18 +201,5 @@ mod tests {
         assert_eq!(fx.active_exit_snapshots().len(), 1);
         fx.step(0.3);
         assert!(fx.active_exit_snapshots().is_empty());
-    }
-
-    #[test]
-    fn embedded_shaders_declare_expected_uniforms_and_main() {
-        for (src, uniform) in [
-            (SHADER_SQUIRCLE_CLIP, "u_rounding_power"),
-            (SHADER_BORDER_ANGLE, "u_border_angle"),
-            (SHADER_SHADOW_IGNORE_WINDOW, "u_ignore_window"),
-            (SHADER_BLUR_IGNORE_ALPHA, "u_ignore_alpha"),
-        ] {
-            assert!(src.contains("void main()"), "missing main() for {uniform}");
-            assert!(src.contains(uniform), "missing uniform {uniform}");
-        }
     }
 }

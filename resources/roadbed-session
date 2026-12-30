@@ -20,11 +20,18 @@ if [ -n "$SHELL" ] &&
   fi
 fi
 
+if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    echo 'A graphical session is already active (WAYLAND_DISPLAY is set); refusing to start roadbed-session.' >&2
+    exit 1
+fi
+
 if hash systemctl >/dev/null 2>&1; then
-    if systemctl --user -q is-active roadbed.service; then
-      echo 'A roadbed session is already running.'
-      exit 1
-    fi
+    for unit in roadbed.service niri.service graphical-session.target lamproom-session.target; do
+        if systemctl --user -q is-active "$unit"; then
+            echo "Cannot start roadbed-session while $unit is active." >&2
+            exit 1
+        fi
+    done
 
     systemctl --user reset-failed
 

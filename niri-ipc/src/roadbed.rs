@@ -105,17 +105,16 @@ pub struct RoadbedWindowRect {
 }
 
 /// Status of the Trusted Attention exclusive grab plane.
+///
+/// The anti-spoofing nonce is intentionally omitted from ordinary IPC so
+/// untrusted clients on `NIRI_SOCKET` cannot copy it into a fake prompt.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct RoadbedTrustStatus {
     /// Whether an exclusive Trusted Attention session is currently active.
     pub active: bool,
-    /// Executable basename of the holding client, if active.
+    /// Executable path of the holding client, if active.
     pub client_bin: Option<String>,
-    /// Prompt reason reported by the client, if active.
-    pub reason: Option<String>,
-    /// 6-character hex nonce rendered in compositor chrome, if active.
-    pub nonce: Option<String>,
     /// Count of synthetic virtual keyboard/pointer events dropped during grabs.
     pub blocked_synthetic_inputs: u64,
 }

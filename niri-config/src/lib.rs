@@ -3041,10 +3041,10 @@ mod tests {
                     block_virtual_input: true,
                     exclude_from_capture: true,
                     allow_bins: [
-                        "broker-dialog",
-                        "credential-broker",
-                        "depot-polkit",
-                        "lamproom-polkit",
+                        "/usr/bin/broker-dialog",
+                        "/usr/bin/credential-broker",
+                        "/usr/bin/depot-polkit",
+                        "/usr/bin/lamproom-polkit",
                     ],
                     dim_color: "#2e3440cc",
                 },
@@ -3076,7 +3076,7 @@ mod tests {
                     default_profile: "desk",
                 },
                 fx: RoadbedFx {
-                    enabled: true,
+                    enabled: false,
                     rounding_power: 2.0,
                     ignore_alpha: 0.3,
                     shadow_ignore_window: true,

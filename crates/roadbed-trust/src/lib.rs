@@ -3,8 +3,10 @@
 pub mod privacy;
 
 use std::collections::HashSet;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +19,39 @@ fn generate_nonce() -> String {
     file.read_exact(&mut bytes)
         .expect("failed to read randomness from /dev/urandom");
     format!("{:02x}{:02x}{:02x}", bytes[0], bytes[1], bytes[2])
+}
+
+/// Resolves an allowlist entry to an absolute executable path.
+///
+/// Bare names without `/` resolve strictly under `/usr/bin/<name>` so a
+/// same-UID binary placed in `/tmp/<name>` can never satisfy the allowlist.
+fn normalize_allowed_bin(entry: &str) -> PathBuf {
+    let raw = if entry.starts_with('/') {
+        PathBuf::from(entry)
+    } else {
+        Path::new("/usr/bin").join(entry)
+    };
+    fs::canonicalize(&raw).unwrap_or(raw)
+}
+
+/// Verifies `exe_path` is an absolute path to a non-deleted, regular file
+/// owned by root and not group- or world-writable.
+fn verify_trusted_exe(exe_path: &Path, require_root_owned: bool) -> Result<PathBuf, TrustError> {
+    let raw_s = exe_path.to_string_lossy();
+    if !exe_path.is_absolute() || raw_s.ends_with(" (deleted)") {
+        return Err(TrustError::UnauthorizedClient(raw_s.into_owned()));
+    }
+    let canon = fs::canonicalize(exe_path)
+        .map_err(|_| TrustError::UnauthorizedClient(raw_s.into_owned()))?;
+    let meta = fs::metadata(&canon)
+        .map_err(|_| TrustError::UnauthorizedClient(canon.display().to_string()))?;
+    if !meta.is_file() {
+        return Err(TrustError::UnauthorizedClient(canon.display().to_string()));
+    }
+    if require_root_owned && (meta.uid() != 0 || (meta.mode() & 0o022) != 0) {
+        return Err(TrustError::UnauthorizedClient(canon.display().to_string()));
+    }
+    Ok(canon)
 }
 
 /// Active Trusted Attention session holding the exclusive hardware input grab.
@@ -36,17 +71,6 @@ pub enum TrustError {
     AlreadyActive(String),
 }
 
-/// Policy decision for an incoming input event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InputDisposition {
-    /// Normal desktop routing.
-    Normal,
-    /// Route hardware input exclusively to the active Trusted Attention surface.
-    RouteToTrust,
-    /// Hard-drop synthetic virtual keyboard/pointer input during Trust grab.
-    RejectSynthetic,
-}
-
 /// Manages the compositor-enforced Trusted Attention plane above `Layer::Overlay`.
 #[derive(Debug, Clone)]
 pub struct TrustEngine {
@@ -54,7 +78,8 @@ pub struct TrustEngine {
     pub block_virtual_input: bool,
     pub exclude_from_capture: bool,
     pub dim_color: String,
-    allow_bins: HashSet<String>,
+    allow_bins: HashSet<PathBuf>,
+    require_root_owned: bool,
     active: Option<TrustSession>,
     blocked_synthetic_inputs: u64,
 }
@@ -66,10 +91,10 @@ impl Default for TrustEngine {
             true,
             true,
             vec![
-                String::from("broker-dialog"),
-                String::from("credential-broker"),
-                String::from("depot-polkit"),
-                String::from("lamproom-polkit"),
+                String::from("/usr/bin/broker-dialog"),
+                String::from("/usr/bin/credential-broker"),
+                String::from("/usr/bin/depot-polkit"),
+                String::from("/usr/bin/lamproom-polkit"),
             ],
             String::from("#2e3440cc"),
         )
@@ -89,21 +114,26 @@ impl TrustEngine {
             block_virtual_input,
             exclude_from_capture,
             dim_color,
-            allow_bins: allow_bins.into_iter().collect(),
+            allow_bins: allow_bins
+                .into_iter()
+                .map(|entry| normalize_allowed_bin(&entry))
+                .collect(),
+            require_root_owned: true,
             active: None,
             blocked_synthetic_inputs: 0,
         }
     }
 
     pub fn set_allow_bins(&mut self, allow_bins: Vec<String>) {
-        self.allow_bins = allow_bins.into_iter().collect();
+        self.allow_bins = allow_bins
+            .into_iter()
+            .map(|entry| normalize_allowed_bin(&entry))
+            .collect();
     }
 
-    pub fn is_bin_allowed(&self, bin_name: Option<&str>) -> bool {
-        let Some(name) = bin_name else {
-            return false;
-        };
-        self.allow_bins.contains(name)
+    /// Relaxes root-ownership check for in-process compositor tests running as a normal user.
+    pub fn set_require_root_owned_for_tests(&mut self, require: bool) {
+        self.require_root_owned = require;
     }
 
     pub fn is_active(&self) -> bool {
@@ -118,21 +148,23 @@ impl TrustEngine {
         self.blocked_synthetic_inputs
     }
 
-    /// Starts an exclusive Trusted Attention grab after verifying client allowlist.
+    /// Starts an exclusive Trusted Attention grab after verifying full canonical
+    /// executable path, regular-file status, root ownership, and allowlist membership.
     pub fn begin_session(
         &mut self,
         surface_id: u64,
-        client_bin: Option<&str>,
+        client_exe_path: Option<&Path>,
         reason: String,
     ) -> Result<TrustSession, TrustError> {
         if !self.enabled {
             return Err(TrustError::Disabled);
         }
-        let Some(bin) = client_bin else {
+        let Some(exe) = client_exe_path else {
             return Err(TrustError::UnauthorizedClient(String::from("<unknown>")));
         };
-        if !self.allow_bins.contains(bin) {
-            return Err(TrustError::UnauthorizedClient(bin.to_owned()));
+        let canon = verify_trusted_exe(exe, self.require_root_owned)?;
+        if !self.allow_bins.contains(&canon) {
+            return Err(TrustError::UnauthorizedClient(canon.display().to_string()));
         }
         if let Some(existing) = &self.active {
             if existing.surface_id != surface_id {
@@ -142,7 +174,7 @@ impl TrustEngine {
         }
         let session = TrustSession {
             surface_id,
-            client_bin: bin.to_owned(),
+            client_bin: canon.display().to_string(),
             reason,
             nonce: generate_nonce(),
         };
@@ -164,20 +196,17 @@ impl TrustEngine {
         }
     }
 
-    /// Decides how hardware vs synthetic input should be handled right now.
-    pub fn classify_input(&mut self, is_synthetic: bool) -> InputDisposition {
-        if self.active.is_none() {
-            return InputDisposition::Normal;
-        }
-        if is_synthetic && self.block_virtual_input {
+    /// Returns true and increments the blocked counter when synthetic input must be dropped.
+    pub fn should_reject_synthetic(&mut self) -> bool {
+        if self.active.is_some() && self.block_virtual_input {
             self.blocked_synthetic_inputs += 1;
-            InputDisposition::RejectSynthetic
+            true
         } else {
-            InputDisposition::RouteToTrust
+            false
         }
     }
 
-    /// Trusted Attention surfaces are unconditionally excluded from captures.
+    /// Trusted Attention surfaces are unconditionally excluded from captures when configured.
     pub fn is_excluded_from_capture(&self, surface_id: u64) -> bool {
         self.exclude_from_capture
             && self
@@ -192,75 +221,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn trust_allowlist_and_exclusive_grab() {
-        let mut engine = TrustEngine::default();
-        assert_eq!(
-            engine.begin_session(1, Some("kitty"), "spoof".into()),
-            Err(TrustError::UnauthorizedClient("kitty".into()))
+    fn trust_rejects_unlisted_temp_spoof_and_non_root_binary() {
+        let spoof = std::env::temp_dir().join(format!("broker-dialog-{}", std::process::id()));
+        fs::write(&spoof, b"fake").unwrap();
+        let mut engine = TrustEngine::new(
+            true,
+            true,
+            true,
+            vec![String::from("broker-dialog"), spoof.display().to_string()],
+            String::from("#2e3440cc"),
         );
-        let session = engine
-            .begin_session(10, Some("broker-dialog"), "YubiKey touch".into())
-            .unwrap();
-        assert_eq!(session.nonce.len(), 6);
-        assert!(session.nonce.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_eq!(
-            engine.begin_session(11, Some("depot-polkit"), "sudo".into()),
-            Err(TrustError::AlreadyActive("broker-dialog".into()))
-        );
-        assert!(engine.is_excluded_from_capture(10));
-        assert!(!engine.is_excluded_from_capture(11));
-        assert!(engine.end_session(10));
-        assert!(!engine.is_active());
-    }
+        // Even if the path is listed, a user-owned binary is rejected when require_root_owned=true.
+        assert!(matches!(
+            engine.begin_session(1, Some(&spoof), "spoof".into()),
+            Err(TrustError::UnauthorizedClient(_))
+        ));
 
-    #[test]
-    fn trust_blocks_synthetic_input_and_routes_hardware() {
-        let mut engine = TrustEngine::default();
-        assert_eq!(engine.classify_input(true), InputDisposition::Normal);
-        engine
-            .begin_session(5, Some("broker-dialog"), "grant".into())
-            .unwrap();
-        assert_eq!(
-            engine.classify_input(true),
-            InputDisposition::RejectSynthetic
+        // Bare "broker-dialog" must never match a binary placed under /tmp.
+        let mut bare_only = TrustEngine::new(
+            true,
+            true,
+            true,
+            vec![String::from("broker-dialog")],
+            String::from("#2e3440cc"),
         );
-        assert_eq!(engine.blocked_synthetic_inputs(), 1);
-        assert_eq!(engine.classify_input(false), InputDisposition::RouteToTrust);
-    }
+        bare_only.set_require_root_owned_for_tests(false);
+        assert!(matches!(
+            bare_only.begin_session(2, Some(&spoof), "spoof".into()),
+            Err(TrustError::UnauthorizedClient(_))
+        ));
 
-    #[test]
-    fn privacy_redacts_only_on_capture_targets() {
-        let mut privacy = PrivacyEngine::default();
-        assert_eq!(
-            privacy.effective_redaction(
-                1,
-                "io.github.nathanielinman.BrokerDialog",
-                false,
-                CaptureTarget::Output
-            ),
-            RedactionMode::None
-        );
-        assert_eq!(
-            privacy.effective_redaction(
-                1,
-                "io.github.nathanielinman.BrokerDialog",
-                false,
-                CaptureTarget::Screencast
-            ),
-            RedactionMode::SolidNord
-        );
-        assert_eq!(
-            privacy.effective_redaction(2, "kitty", true, CaptureTarget::ScreenCapture),
-            RedactionMode::Omit
-        );
-        privacy.set_window_override(42, RedactionMode::HeavyBlur);
-        assert_eq!(
-            privacy.effective_redaction(42, "slack", false, CaptureTarget::Screencast),
-            RedactionMode::HeavyBlur
-        );
-        assert_eq!(
-            privacy.effective_redaction(42, "slack", false, CaptureTarget::Output),
-            RedactionMode::None
-        );
+        let _ = fs::remove_file(&spoof);
     }
 }

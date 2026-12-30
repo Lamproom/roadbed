@@ -47,7 +47,7 @@ roadbed {
         enabled
         block-virtual-input
         exclude-from-capture
-        allow-bins "broker-dialog" "credential-broker" "depot-polkit" "lamproom-polkit"
+        allow-bins "/usr/bin/broker-dialog" "/usr/bin/credential-broker" "/usr/bin/depot-polkit" "/usr/bin/lamproom-polkit"
         dim-color "#2e3440cc"
     }
 
@@ -76,7 +76,7 @@ roadbed {
     }
 
     fx {
-        enabled
+        // Phase 2 scaffolding: shader and animation hooks are disabled in v0.1.0.
         rounding-power 2.0
         ignore-alpha 0.3
         shadow-ignore-window

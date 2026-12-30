@@ -468,7 +468,9 @@ impl Thumbnail {
         //
         // If the window is hidden (kind="hide"), it still makes sense to show its slot in the MRU,
         // otherwise there would be a weird gap.
-        let should_block_out = ctx.target.should_block_out(mapped.rules().block_out_from);
+        let should_block_out = ctx
+            .target
+            .should_block_out(mapped.effective_block_out_from());
         let title_texture = title_texture.filter(|_| !should_block_out);
 
         if let Some((texture, size)) = title_texture {

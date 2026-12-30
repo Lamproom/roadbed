@@ -172,9 +172,13 @@ impl Dispatch<ZlrTracksManagerV1, ()> for ClientState {
 #[test]
 fn privileged_socket_is_0600_and_isolates_globals() {
     let sock_path = temp_socket_path("shell");
-    let listener = bind_privileged_socket(&sock_path).unwrap();
+    let (listener, guard) = bind_privileged_socket(&sock_path).unwrap();
     let mode = fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
+
+    // Second instance must fail while the live lock is held, without unlinking the socket.
+    assert!(bind_privileged_socket(&sock_path).is_err());
+    assert!(sock_path.exists());
 
     // Refuses to clobber a non-socket regular file.
     let regular = sock_path.parent().unwrap().join("not-a-socket");
@@ -282,6 +286,9 @@ fn privileged_socket_is_0600_and_isolates_globals() {
         );
     }
 
+    // Drop removes the socket and lock file only while inode matches.
+    drop(guard);
+    assert!(!sock_path.exists());
     let _ = fs::remove_dir_all(sock_path.parent().unwrap());
 }
 

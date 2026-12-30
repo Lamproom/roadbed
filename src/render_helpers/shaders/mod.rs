@@ -21,10 +21,6 @@ pub struct Shaders {
     pub custom_resize: RefCell<Option<ShaderProgram>>,
     pub custom_close: RefCell<Option<ShaderProgram>>,
     pub custom_open: RefCell<Option<ShaderProgram>>,
-    pub fx_squircle_clip: Option<ShaderProgram>,
-    pub fx_border_angle: Option<ShaderProgram>,
-    pub fx_shadow_ignore_window: Option<ShaderProgram>,
-    pub fx_blur_ignore_alpha: Option<GlesTexProgram>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -152,72 +148,6 @@ impl Shaders {
             })
             .ok();
 
-        let fx_squircle_clip = ShaderProgram::compile(
-            renderer,
-            roadbed_fx::SHADER_SQUIRCLE_CLIP,
-            &[
-                UniformName::new("u_half_size", UniformType::_2f),
-                UniformName::new("u_radius", UniformType::_1f),
-                UniformName::new("u_rounding_power", UniformType::_1f),
-                UniformName::new("u_color", UniformType::_4f),
-            ],
-            &[],
-        )
-        .map_err(|err| {
-            warn!("error compiling roadbed-fx squircle clip shader: {err:?}");
-        })
-        .ok();
-
-        let fx_border_angle = ShaderProgram::compile(
-            renderer,
-            roadbed_fx::SHADER_BORDER_ANGLE,
-            &[
-                UniformName::new("u_half_size", UniformType::_2f),
-                UniformName::new("u_radius", UniformType::_1f),
-                UniformName::new("u_rounding_power", UniformType::_1f),
-                UniformName::new("u_border_width", UniformType::_1f),
-                UniformName::new("u_border_angle", UniformType::_1f),
-                UniformName::new("u_color_a", UniformType::_4f),
-                UniformName::new("u_color_b", UniformType::_4f),
-            ],
-            &[],
-        )
-        .map_err(|err| {
-            warn!("error compiling roadbed-fx border angle shader: {err:?}");
-        })
-        .ok();
-
-        let fx_shadow_ignore_window = ShaderProgram::compile(
-            renderer,
-            roadbed_fx::SHADER_SHADOW_IGNORE_WINDOW,
-            &[
-                UniformName::new("u_half_size", UniformType::_2f),
-                UniformName::new("u_radius", UniformType::_1f),
-                UniformName::new("u_rounding_power", UniformType::_1f),
-                UniformName::new("u_softness", UniformType::_1f),
-                UniformName::new("u_ignore_window", UniformType::_1f),
-                UniformName::new("u_shadow_color", UniformType::_4f),
-            ],
-            &[],
-        )
-        .map_err(|err| {
-            warn!("error compiling roadbed-fx shadow ignore_window shader: {err:?}");
-        })
-        .ok();
-
-        let fx_blur_ignore_alpha = renderer
-            .compile_custom_texture_shader(
-                roadbed_fx::SHADER_BLUR_IGNORE_ALPHA,
-                &[
-                    UniformName::new("u_ignore_alpha", UniformType::_1f),
-                    UniformName::new("u_blur_alpha", UniformType::_1f),
-                ],
-            )
-            .map_err(|err| {
-                warn!("error compiling roadbed-fx blur ignore_alpha shader: {err:?}");
-            })
-            .ok();
-
         Self {
             border,
             shadow,
@@ -229,10 +159,6 @@ impl Shaders {
             custom_resize: RefCell::new(None),
             custom_close: RefCell::new(None),
             custom_open: RefCell::new(None),
-            fx_squircle_clip,
-            fx_border_angle,
-            fx_shadow_ignore_window,
-            fx_blur_ignore_alpha,
         }
     }
 

@@ -34,14 +34,19 @@ pub struct VirtualKeyboardKeymap {
 
 impl VirtualKeyboardHandler for State {
     fn process_virtual_keyboard_event(&mut self, event: InputEvent<VirtualKeyboardBackend>) {
-        if self.niri.roadbed_check_synthetic_input("virtual-keyboard") {
-            return;
-        }
         match event {
             InputEvent::Keyboard { event } => {
                 let device = event.device();
+                let is_ime = self.is_input_method_virtual_keyboard(&device);
+                let is_release = event.state() == smithay::backend::input::KeyState::Released;
+                if !is_ime
+                    && !is_release
+                    && self.niri.roadbed_check_synthetic_input("virtual-keyboard")
+                {
+                    return;
+                }
                 self.activate_virtual_keyboard_keymap(&device);
-                if self.is_input_method_virtual_keyboard(&device) {
+                if is_ime {
                     // Do not forward passed-through events from a grab back to
                     // the grab.
                     self.forward_input_method_key(&event);
@@ -58,6 +63,15 @@ impl VirtualKeyboardHandler for State {
                 mods_locked,
                 group,
             }) => {
+                let is_ime = self.is_input_method_virtual_keyboard(&device);
+                if !is_ime
+                    && mods_depressed != 0
+                    && self
+                        .niri
+                        .roadbed_check_synthetic_input("virtual-keyboard-mods")
+                {
+                    return;
+                }
                 self.activate_virtual_keyboard_keymap(&device);
 
                 let keyboard = self.niri.seat.get_keyboard().unwrap();

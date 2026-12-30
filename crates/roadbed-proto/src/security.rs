@@ -1,12 +1,32 @@
-use std::fs::{self, Permissions};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io;
-use std::os::fd::BorrowedFd;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 
-/// Default socket filename inside `$XDG_RUNTIME_DIR`.
+/// Default socket filename inside `$XDG_RUNTIME_DIR` when no Wayland display name exists.
 pub const SHELL_SOCKET_NAME: &str = "roadbed-shell.sock";
+
+/// Returns a per-display privileged shell socket filename inside `$XDG_RUNTIME_DIR`.
+pub fn shell_socket_name_for_display(display: Option<&str>) -> String {
+    match display.filter(|s| !s.is_empty()) {
+        Some(name) => {
+            let clean: String = name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            format!("roadbed-shell-{clean}.sock")
+        }
+        None => String::from(SHELL_SOCKET_NAME),
+    }
+}
 
 /// Environment variable naming the privileged shell socket.
 pub const SHELL_SOCKET_ENV: &str = "ROADBED_SHELL_SOCKET";
@@ -24,8 +44,6 @@ pub struct PeerCredentials {
 impl PeerCredentials {
     /// Reads `SO_PEERCRED` from a connected Unix socket file descriptor.
     pub fn from_fd(fd: BorrowedFd<'_>) -> io::Result<Self> {
-        use std::os::fd::AsRawFd;
-
         let mut ucred = libc::ucred {
             pid: 0,
             uid: 0,
@@ -75,7 +93,6 @@ impl PeerCredentials {
         let Some(name) = self.exe_name.as_deref() else {
             return false;
         };
-        // Strip Linux " (deleted)" suffix only when checking exact basename match?
         // Reject deleted binaries deliberately to avoid TOCTOU execution spoofing.
         allow_bins.iter().any(|allowed| allowed == name)
     }
@@ -138,16 +155,69 @@ pub fn current_euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// Binds the privileged Lamproom shell Unix listener with mode `0600`.
-///
-/// If a stale socket already exists at `path`, it is unlinked first. Non-socket
-/// entries at `path` return an error instead of being deleted.
-pub fn bind_privileged_socket(path: &Path) -> io::Result<UnixListener> {
+/// Holds an exclusive `flock` over a privileged shell socket and only unlinks
+/// the socket path on drop when `(dev, ino)` still matches what we bound.
+#[derive(Debug)]
+pub struct PrivilegedSocketGuard {
+    path: PathBuf,
+    lock_path: PathBuf,
+    _lock_file: File,
+    dev: u64,
+    ino: u64,
+}
+
+impl PrivilegedSocketGuard {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivilegedSocketGuard {
+    fn drop(&mut self) {
+        if let Ok(meta) = fs::symlink_metadata(&self.path) {
+            if meta.file_type().is_socket() && meta.dev() == self.dev && meta.ino() == self.ino {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+/// Binds the privileged Lamproom shell Unix listener with mode `0600` under an
+/// exclusive non-blocking `flock` so a second instance cannot hijack or unlink a
+/// live socket. Non-socket entries at `path` return an error instead of being deleted.
+pub fn bind_privileged_socket(path: &Path) -> io::Result<(UnixListener, PrivilegedSocketGuard)> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             fs::create_dir_all(parent)?;
             fs::set_permissions(parent, Permissions::from_mode(0o700))?;
         }
+    }
+
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)?;
+
+    let flock_rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if flock_rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "privileged socket {} is already locked by a live instance",
+                    path.display()
+                ),
+            ));
+        }
+        return Err(err);
     }
 
     match fs::symlink_metadata(path) {
@@ -167,5 +237,13 @@ pub fn bind_privileged_socket(path: &Path) -> io::Result<UnixListener> {
     let listener = UnixListener::bind(path)?;
     fs::set_permissions(path, Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
-    Ok(listener)
+    let meta = fs::symlink_metadata(path)?;
+    let guard = PrivilegedSocketGuard {
+        path: path.to_path_buf(),
+        lock_path,
+        _lock_file: lock_file,
+        dev: meta.dev(),
+        ino: meta.ino(),
+    };
+    Ok((listener, guard))
 }

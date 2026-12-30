@@ -203,6 +203,8 @@ use crate::window::mapped::{MappedId, WindowCastRenderElements};
 use crate::window::{InitialConfigureState, Mapped, ResolvedWindowRules, Unmapped, WindowRef};
 
 const CLEAR_COLOR_LOCKED: [f32; 4] = [0.3, 0.1, 0.1, 1.];
+const TRUST_DIM_COLOR: [f32; 4] = [0.180, 0.204, 0.251, 0.80];
+const OLED_BLACK_COLOR: [f32; 4] = [0., 0., 0., 1.];
 
 /// How long to keep ignoring the power key after waking up.
 ///
@@ -569,6 +571,8 @@ pub struct OutputState {
     pub lock_render_state: LockRenderState,
     pub lock_surface: Option<LockSurface>,
     pub lock_color_buffer: SolidColorBuffer,
+    pub trust_dim_buffer: SolidColorBuffer,
+    pub oled_black_buffer: SolidColorBuffer,
     screen_transition: Option<ScreenTransition>,
     /// Damage tracker used for the debug damage visualization.
     pub debug_damage_tracker: OutputDamageTracker,
@@ -604,6 +608,7 @@ pub enum KeyboardFocus {
     Layout { surface: Option<WlSurface> },
     LayerShell { surface: WlSurface },
     LockScreen { surface: Option<WlSurface> },
+    TrustedAttention { surface: WlSurface },
     ScreenshotUi,
     ExitConfirmDialog,
     Overview,
@@ -755,6 +760,7 @@ impl KeyboardFocus {
             KeyboardFocus::Layout { surface } => surface.as_ref(),
             KeyboardFocus::LayerShell { surface } => Some(surface),
             KeyboardFocus::LockScreen { surface } => surface.as_ref(),
+            KeyboardFocus::TrustedAttention { surface } => Some(surface),
             KeyboardFocus::ScreenshotUi => None,
             KeyboardFocus::ExitConfirmDialog => None,
             KeyboardFocus::Overview => None,
@@ -767,6 +773,7 @@ impl KeyboardFocus {
             KeyboardFocus::Layout { surface } => surface,
             KeyboardFocus::LayerShell { surface } => Some(surface),
             KeyboardFocus::LockScreen { surface } => surface,
+            KeyboardFocus::TrustedAttention { surface } => Some(surface),
             KeyboardFocus::ScreenshotUi => None,
             KeyboardFocus::ExitConfirmDialog => None,
             KeyboardFocus::Overview => None,
@@ -1391,6 +1398,8 @@ impl State {
             KeyboardFocus::LockScreen {
                 surface: self.niri.lock_surface_focus(),
             }
+        } else if let Some(surface) = self.niri.roadbed_trust_surface() {
+            KeyboardFocus::TrustedAttention { surface }
         } else if self.niri.screenshot_ui.is_open() {
             KeyboardFocus::ScreenshotUi
         } else if self.niri.window_mru_ui.is_open() {
@@ -2953,6 +2962,24 @@ impl Niri {
                 |_, _, state| {
                     let throttle_fps = state.niri.send_throttle_frame_callbacks();
 
+                    // Advance OLED dwell telemetry for lit outputs and redraw if micro-shift moved.
+                    if state.niri.roadbed.oled.enabled {
+                        let prev_shift = state.niri.roadbed.oled.current_shift();
+                        let lit_outputs: Vec<String> = state
+                            .niri
+                            .global_space
+                            .outputs()
+                            .map(|o| o.name())
+                            .filter(|name| !state.niri.roadbed.oled.is_blanked(name))
+                            .collect();
+                        for name in lit_outputs {
+                            state.niri.roadbed.oled.record_dwell(&name, 1);
+                        }
+                        if state.niri.roadbed.oled.current_shift() != prev_shift {
+                            state.niri.queue_redraw_all();
+                        }
+                    }
+
                     // Let's also clean up the texture cache here so DMA-BUFs don't build up
                     // when some client keeps making new ones. Normally the cleanup runs during
                     // rendering, but if there's no rendering for a while (for example, the monitors
@@ -2996,12 +3023,15 @@ impl Niri {
             socket_name
         });
 
-        let shell_socket_path = if create_wayland_socket {
+        let shell_socket_guard = if create_wayland_socket {
             match env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
                 Some(dir) if dir.is_absolute() => {
-                    let path = dir.join(roadbed_proto::security::SHELL_SOCKET_NAME);
+                    let shell_name = roadbed_proto::security::shell_socket_name_for_display(
+                        socket_name.as_ref().and_then(|s| s.to_str()),
+                    );
+                    let path = dir.join(shell_name);
                     match roadbed_proto::security::bind_privileged_socket(&path) {
-                        Ok(listener) => {
+                        Ok((listener, guard)) => {
                             let source = Generic::new(listener, Interest::READ, Mode::Level);
                             event_loop
                                 .insert_source(source, |_, socket, state| {
@@ -3027,7 +3057,7 @@ impl Niri {
                                 })
                                 .unwrap();
                             info!("privileged shell socket listening on: {}", path.display());
-                            Some(path)
+                            Some(guard)
                         }
                         Err(err) => {
                             warn!(
@@ -3048,7 +3078,7 @@ impl Niri {
         };
 
         let roadbed =
-            crate::roadbed::RoadbedState::from_config(&config_.roadbed, shell_socket_path);
+            crate::roadbed::RoadbedState::from_config(&config_.roadbed, shell_socket_guard);
 
         // Synthetic frame-callback timer for offscreen Siding windows so Godot,
         // games, and browsers keep running without --disable-vsync.
@@ -3056,7 +3086,10 @@ impl Niri {
             .insert_source(
                 Timer::from_duration(Duration::from_millis(16)),
                 |_, _, state| {
-                    let next = state.niri.send_roadbed_siding_frames();
+                    let (next, trust_ended) = state.niri.send_roadbed_siding_frames();
+                    if trust_ended {
+                        state.update_keyboard_focus();
+                    }
                     TimeoutAction::ToDuration(next)
                 },
             )
@@ -3287,6 +3320,7 @@ impl Niri {
             peer_uid,
             peer_pid,
             peer_exe_name,
+            peer_exe_path,
             has_security_context,
         } = client;
 
@@ -3301,6 +3335,7 @@ impl Niri {
             peer_uid,
             peer_pid,
             peer_exe_name,
+            peer_exe_path,
             has_security_context,
             xx_hotkey_serial: Default::default(),
         });
@@ -3336,18 +3371,28 @@ impl Niri {
             peer_uid: creds.uid,
             peer_pid: creds.pid,
             peer_exe_name: creds.exe_name,
+            peer_exe_path: creds.exe_path,
             has_security_context: false,
         });
     }
 
-    pub fn send_roadbed_siding_frames(&mut self) -> Duration {
-        self.roadbed.prune_dead_drawers();
+    pub fn send_roadbed_siding_frames(&mut self) -> (Duration, bool) {
+        let trust_ended = self.roadbed.prune_dead_drawers();
+        if trust_ended {
+            self.roadbed_sync_privacy_all();
+            self.queue_redraw_all();
+        }
+        let now_unix_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = self.roadbed.siding.prune_expired_at(now_unix_secs);
         if !self.roadbed.siding.enabled {
-            return Duration::from_secs(1);
+            return (Duration::from_secs(1), trust_ended);
         }
         let due = self.roadbed.siding.due_frame_ticks(Instant::now());
         if due.is_empty() {
-            return self.roadbed.siding.next_timer_interval();
+            return (self.roadbed.siding.next_timer_interval(), trust_ended);
         }
         let output = Output::new(
             String::new(),
@@ -3382,14 +3427,12 @@ impl Niri {
             }
         });
 
-        self.roadbed.siding.next_timer_interval()
+        (self.roadbed.siding.next_timer_interval(), trust_ended)
     }
 
     /// Returns true if synthetic input should be dropped because Trusted Attention is active.
     pub fn roadbed_check_synthetic_input(&mut self, source: &str) -> bool {
-        if self.roadbed.trust.classify_input(true)
-            == roadbed_trust::InputDisposition::RejectSynthetic
-        {
+        if self.roadbed.trust.should_reject_synthetic() {
             if let Some(session) = self.roadbed.trust.active_session() {
                 if let Some(surf) = self.roadbed.attention_surfaces.get(&session.surface_id) {
                     if smithay::reexports::wayland_server::Resource::is_alive(surf) {
@@ -3403,11 +3446,61 @@ impl Niri {
         false
     }
 
-    /// Collects exact screen-space tiled and floating window rectangles across all outputs.
+    /// Returns the live `WlSurface` holding Trusted Attention, if any.
+    pub fn roadbed_trust_surface(&self) -> Option<WlSurface> {
+        self.roadbed.active_trust_surface()
+    }
+
+    /// Computes the centered output-local location for the Trusted Attention surface.
+    pub fn roadbed_trust_surface_loc(
+        &self,
+        output: &Output,
+        surface: &WlSurface,
+    ) -> Point<i32, Logical> {
+        let out_sz = output_size(output);
+        let bbox = smithay::desktop::utils::bbox_from_surface_tree(surface, (0, 0));
+        let x = ((out_sz.w - f64::from(bbox.size.w)) / 2.0).round() as i32 - bbox.loc.x;
+        let y = ((out_sz.h - f64::from(bbox.size.h)) / 2.0).round() as i32 - bbox.loc.y;
+        Point::new(x, y)
+    }
+
+    /// Resolves effective capture-plane redaction mode for a window surface.
+    pub fn roadbed_effective_redaction(
+        &self,
+        surface: &WlSurface,
+        app_id: &str,
+    ) -> roadbed_trust::RedactionMode {
+        if self.roadbed.trust.exclude_from_capture
+            && self.roadbed.active_trust_surface().as_ref() == Some(surface)
+        {
+            return roadbed_trust::RedactionMode::Omit;
+        }
+        let surface_override = with_states(surface, |states| {
+            states
+                .data_map
+                .get::<crate::roadbed::RoadbedSurfacePrivacy>()
+                .and_then(|p| *p.0.lock().unwrap())
+        });
+        surface_override.unwrap_or_else(|| self.roadbed.privacy.policy_for_window(0, app_id))
+    }
+
+    /// Collects exact content-space rectangles for windows on active workspaces across all outputs.
     pub fn roadbed_window_rects(&self) -> Vec<roadbed_trust::WindowScreenRect> {
+        let active_ws: HashSet<WorkspaceId> = self
+            .layout
+            .workspaces()
+            .filter(|(mon, ws_idx, _)| mon.is_some_and(|m| m.active_workspace_idx() == *ws_idx))
+            .map(|(_, _, ws)| ws.id())
+            .collect();
         let mut rects = Vec::new();
         self.layout
-            .with_windows(|mapped, output, _ws_id, win_layout| {
+            .with_windows(|mapped, output, ws_id, win_layout| {
+                let Some(ws_id) = ws_id else {
+                    return;
+                };
+                if !active_ws.contains(&ws_id) {
+                    return;
+                }
                 let Some(pos_in_ws) = win_layout.tile_pos_in_workspace_view else {
                     return;
                 };
@@ -3423,16 +3516,17 @@ impl Niri {
                     )
                 });
                 let wid = mapped.id().get();
-                let redaction = self.roadbed.privacy.policy_for_window(wid, &app_id);
+                let redaction =
+                    self.roadbed_effective_redaction(mapped.toplevel().wl_surface(), &app_id);
                 rects.push(roadbed_trust::WindowScreenRect {
                     window_id: wid,
                     app_id,
                     title,
                     output: out_name,
-                    x: f64::from(out_loc.x) + pos_in_ws.0,
-                    y: f64::from(out_loc.y) + pos_in_ws.1,
-                    width: win_layout.tile_size.0,
-                    height: win_layout.tile_size.1,
+                    x: f64::from(out_loc.x) + pos_in_ws.0 + win_layout.window_offset_in_tile.0,
+                    y: f64::from(out_loc.y) + pos_in_ws.1 + win_layout.window_offset_in_tile.1,
+                    width: f64::from(win_layout.window_size.0),
+                    height: f64::from(win_layout.window_size.1),
                     floating: mapped.is_floating(),
                     redaction,
                 });
@@ -3443,24 +3537,30 @@ impl Niri {
     /// Re-applies Roadbed privacy capture-plane redaction rules to every mapped window.
     pub fn roadbed_sync_privacy_all(&mut self) {
         let privacy = self.roadbed.privacy.clone();
+        let trust_surface = self
+            .roadbed
+            .trust
+            .exclude_from_capture
+            .then(|| self.roadbed.active_trust_surface())
+            .flatten();
         self.layout.with_windows_mut(|mapped, _| {
-            let app_id = crate::utils::with_toplevel_role(mapped.toplevel(), |role| {
-                role.app_id.clone().unwrap_or_default()
-            });
-            let mode = privacy.policy_for_window(mapped.id().get(), &app_id);
-            let block_out = match mode {
-                roadbed_trust::RedactionMode::None => None,
-                roadbed_trust::RedactionMode::SolidNord
-                | roadbed_trust::RedactionMode::HeavyBlur => Some(niri_config::BlockOutFrom {
-                    target: niri_config::BlockOutTarget::ScreenCapture,
-                    kind: niri_config::BlockOutKind::Fill,
-                }),
-                roadbed_trust::RedactionMode::Omit => Some(niri_config::BlockOutFrom {
-                    target: niri_config::BlockOutTarget::ScreenCapture,
-                    kind: niri_config::BlockOutKind::Hide,
-                }),
+            let surf = mapped.toplevel().wl_surface();
+            let mode = if trust_surface.as_ref() == Some(surf) {
+                roadbed_trust::RedactionMode::Omit
+            } else {
+                let surface_override = with_states(surf, |states| {
+                    states
+                        .data_map
+                        .get::<crate::roadbed::RoadbedSurfacePrivacy>()
+                        .and_then(|p| *p.0.lock().unwrap())
+                });
+                let app_id = crate::utils::with_toplevel_role(mapped.toplevel(), |role| {
+                    role.app_id.clone().unwrap_or_default()
+                });
+                surface_override.unwrap_or_else(|| privacy.policy_for_window(0, &app_id))
             };
-            mapped.set_roadbed_block_out(block_out);
+            mapped
+                .set_roadbed_block_out(crate::roadbed::RoadbedState::redaction_to_block_out(mode));
         });
     }
 
@@ -3686,6 +3786,8 @@ impl Niri {
             lock_render_state,
             lock_surface: None,
             lock_color_buffer: SolidColorBuffer::new(size, CLEAR_COLOR_LOCKED),
+            trust_dim_buffer: SolidColorBuffer::new(size, TRUST_DIM_COLOR),
+            oled_black_buffer: SolidColorBuffer::new(size, OLED_BLACK_COLOR),
             screen_transition: None,
             debug_damage_tracker: OutputDamageTracker::from_output(&output),
         };
@@ -3809,6 +3911,8 @@ impl Niri {
             state.backdrop_buffer.resize(output_size);
 
             state.lock_color_buffer.resize(output_size);
+            state.trust_dim_buffer.resize(output_size);
+            state.oled_black_buffer.resize(output_size);
             if let Some(lock_surface) = &state.lock_surface {
                 configure_lock_surface(lock_surface, output);
 
@@ -4200,6 +4304,42 @@ impl Niri {
                     (pos_within_output + output_pos_in_global_space).to_f64(),
                 )
             });
+
+            return rv;
+        } else if let Some(trust_surface) = self.roadbed_trust_surface() {
+            // Exclusive Trusted Attention grab: block all background pointer and touch input.
+            if self.layout.active_output() == Some(output) {
+                let location = self.roadbed_trust_surface_loc(output, &trust_surface);
+                for (popup, offset) in PopupManager::popups_for_surface(&trust_surface) {
+                    let popup_surface = popup.wl_surface();
+                    let popup_geo = popup.geometry();
+                    let surface_loc = location + offset - popup_geo.loc;
+                    if let Some((surface, pos_within_output)) = under_from_surface_tree(
+                        popup_surface,
+                        pos_within_output,
+                        surface_loc,
+                        WindowSurfaceType::ALL,
+                    ) {
+                        rv.surface = Some((
+                            surface,
+                            (pos_within_output + output_pos_in_global_space).to_f64(),
+                        ));
+                        return rv;
+                    }
+                }
+                rv.surface = under_from_surface_tree(
+                    &trust_surface,
+                    pos_within_output,
+                    location,
+                    WindowSurfaceType::ALL,
+                )
+                .map(|(surface, pos_within_output)| {
+                    (
+                        surface,
+                        (pos_within_output + output_pos_in_global_space).to_f64(),
+                    )
+                });
+            }
 
             return rv;
         }
@@ -4926,6 +5066,7 @@ impl Niri {
             // FIXME: when going into the screenshot UI from a layer-shell focus, and then back to
             // layer-shell, the layout will briefly draw as active, despite never having focus.
             KeyboardFocus::LockScreen { .. } => true,
+            KeyboardFocus::TrustedAttention { .. } => true,
             KeyboardFocus::ScreenshotUi => true,
             KeyboardFocus::ExitConfirmDialog => true,
             KeyboardFocus::Overview => true,
@@ -5198,6 +5339,20 @@ impl Niri {
             push
         };
 
+        // Solid-black OLED blanking keeps the DisplayPort link active while emitting zero light.
+        if ctx.target == RenderTarget::Output && self.roadbed.oled.is_blanked(&output.name()) {
+            push(
+                SolidColorRenderElement::from_buffer(
+                    &state.oled_black_buffer,
+                    (0., 0.),
+                    1.,
+                    Kind::Unspecified,
+                )
+                .into(),
+            );
+            return;
+        }
+
         // The pointer goes on the top.
         if include_pointer && self.pointer_visibility.is_visible() {
             self.render_pointer(ctx.renderer, output, &mut |elem| push(elem.into()));
@@ -5299,6 +5454,61 @@ impl Niri {
             );
 
             return;
+        }
+
+        // Render Trusted Attention above Layer::Overlay on physical outputs only.
+        if let Some(trust_surface) = self.roadbed_trust_surface() {
+            let exclude =
+                self.roadbed.trust.exclude_from_capture && ctx.target != RenderTarget::Output;
+            if !exclude && ctx.target == RenderTarget::Output {
+                if self.layout.active_output() == Some(output) {
+                    let location = self.roadbed_trust_surface_loc(output, &trust_surface);
+                    let bbox =
+                        smithay::desktop::utils::bbox_from_surface_tree(&trust_surface, (0, 0));
+                    for (popup, offset) in PopupManager::popups_for_surface(&trust_surface) {
+                        let popup_surface = popup.wl_surface();
+                        let popup_geo = popup.geometry();
+                        let surface_loc = location + offset - popup_geo.loc;
+                        push_elements_from_surface_tree(
+                            ctx.renderer,
+                            popup_surface,
+                            surface_loc.to_physical_precise_round(output_scale),
+                            output_scale,
+                            1.,
+                            Kind::Unspecified,
+                            &mut |elem| push(elem.into()),
+                        );
+                    }
+                    push_elements_from_surface_tree(
+                        ctx.renderer,
+                        &trust_surface,
+                        location.to_physical_precise_round(output_scale),
+                        output_scale,
+                        1.,
+                        Kind::Unspecified,
+                        &mut |elem| push(elem.into()),
+                    );
+                    let badge_loc = Point::from((
+                        f64::from(location.x + bbox.loc.x),
+                        f64::from(location.y + bbox.loc.y - 34).max(8.0),
+                    ));
+                    if let Some(badge) =
+                        self.roadbed
+                            .render_trust_badge(ctx.renderer, output_scale.x, badge_loc)
+                    {
+                        push(badge.into());
+                    }
+                }
+                push(
+                    SolidColorRenderElement::from_buffer(
+                        &state.trust_dim_buffer,
+                        (0., 0.),
+                        1.,
+                        Kind::Unspecified,
+                    )
+                    .into(),
+                );
+            }
         }
 
         // Prepare the background elements.
@@ -5609,8 +5819,25 @@ impl Niri {
         for_backdrop: bool,
         push: &mut dyn FnMut(LayerSurfaceRenderElement<R>),
     ) {
+        let shift = if ctx.target == RenderTarget::Output
+            && self.roadbed.oled.enabled
+            && matches!(layer, Layer::Top | Layer::Bottom)
+        {
+            let (dx, dy) = self.roadbed.oled.current_shift();
+            Point::new(f64::from(dx), f64::from(dy))
+        } else {
+            Point::new(0., 0.)
+        };
+        let exclude_trust =
+            self.roadbed.trust.exclude_from_capture && ctx.target != RenderTarget::Output;
+        let trust_surface = exclude_trust
+            .then(|| self.roadbed_trust_surface())
+            .flatten();
         for (mapped, geo) in self.layers_in_render_order(layer_map, layer, for_backdrop) {
-            let loc = geo.loc.to_f64();
+            if trust_surface.as_ref() == Some(mapped.surface().wl_surface()) {
+                continue;
+            }
+            let loc = geo.loc.to_f64() + shift;
             let xray_pos = xray_pos.offset(loc);
             mapped.render_normal(ctx.r(), ns, loc, xray_pos, push);
         }
@@ -5626,8 +5853,25 @@ impl Niri {
         for_backdrop: bool,
         push: &mut dyn FnMut(LayerSurfaceRenderElement<R>),
     ) {
+        let shift = if ctx.target == RenderTarget::Output
+            && self.roadbed.oled.enabled
+            && matches!(layer, Layer::Top | Layer::Bottom)
+        {
+            let (dx, dy) = self.roadbed.oled.current_shift();
+            Point::new(f64::from(dx), f64::from(dy))
+        } else {
+            Point::new(0., 0.)
+        };
+        let exclude_trust =
+            self.roadbed.trust.exclude_from_capture && ctx.target != RenderTarget::Output;
+        let trust_surface = exclude_trust
+            .then(|| self.roadbed_trust_surface())
+            .flatten();
         for (mapped, geo) in self.layers_in_render_order(layer_map, layer, for_backdrop) {
-            let loc = geo.loc.to_f64();
+            if trust_surface.as_ref() == Some(mapped.surface().wl_surface()) {
+                continue;
+            }
+            let loc = geo.loc.to_f64() + shift;
             let xray_pos = xray_pos.offset(loc);
             mapped.render_popups(ctx.r(), ns, loc, xray_pos, push);
         }
@@ -7330,7 +7574,7 @@ impl Niri {
         path: Option<String>,
     ) -> anyhow::Result<()> {
         let target = RenderTarget::ScreenCapture;
-        if target.should_hide(mapped.rules().block_out_from) {
+        if target.should_hide(mapped.effective_block_out_from()) {
             // We won't have any elements to render. Saving a fully transparent picture is odd.
             bail!("window is hidden from screen capture");
         }
@@ -8382,6 +8626,7 @@ pub struct NewClient {
     pub peer_uid: u32,
     pub peer_pid: i32,
     pub peer_exe_name: Option<String>,
+    pub peer_exe_path: Option<PathBuf>,
     pub has_security_context: bool,
 }
 
@@ -8395,6 +8640,7 @@ impl NewClient {
             peer_uid: 0,
             peer_pid: 0,
             peer_exe_name: None,
+            peer_exe_path: None,
             has_security_context: restricted,
         }
     }
@@ -8416,6 +8662,8 @@ pub struct ClientState {
     pub peer_pid: i32,
     /// Peer executable basename read from `/proc/<pid>/exe`.
     pub peer_exe_name: Option<String>,
+    /// Peer canonical/raw executable path read from `/proc/<pid>/exe`.
+    pub peer_exe_path: Option<PathBuf>,
     /// Whether this client was created via `wp_security_context_v1` or the restricted socket.
     pub has_security_context: bool,
     /// Serial and deadline for xdg-activation tokens minting from xx-hotkey.

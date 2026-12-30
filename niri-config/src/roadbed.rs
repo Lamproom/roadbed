@@ -98,10 +98,10 @@ impl Default for RoadbedTrust {
             block_virtual_input: true,
             exclude_from_capture: true,
             allow_bins: vec![
-                String::from("broker-dialog"),
-                String::from("credential-broker"),
-                String::from("depot-polkit"),
-                String::from("lamproom-polkit"),
+                String::from("/usr/bin/broker-dialog"),
+                String::from("/usr/bin/credential-broker"),
+                String::from("/usr/bin/depot-polkit"),
+                String::from("/usr/bin/lamproom-polkit"),
             ],
             dim_color: String::from("#2e3440cc"),
         }
@@ -294,7 +294,7 @@ pub struct RoadbedFx {
 impl Default for RoadbedFx {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             rounding_power: 2.0,
             ignore_alpha: 0.3,
             shadow_ignore_window: true,

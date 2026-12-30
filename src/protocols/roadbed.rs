@@ -25,9 +25,11 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
 };
+use smithay::wayland::compositor::with_states;
 
 use crate::niri::{ClientState, State};
 use crate::protocols::EmptyData;
+use crate::roadbed::RoadbedSurfacePrivacy;
 
 /// Returns true only for same-UID clients connected via `roadbed-shell.sock`
 /// that are neither restricted nor attached to a `wp_security_context_v1`.
@@ -79,6 +81,7 @@ impl RoadbedProtocolsState {
 /// Per-surface Trusted Attention metadata.
 pub struct AttentionSurfaceData {
     pub surface_id: u64,
+    pub surface: WlSurface,
     pub reason: String,
 }
 
@@ -90,7 +93,7 @@ pub struct PrivacySurfaceData {
 /// Per-surface drawer anchor state attached to a `zlr_drawer_surface_v1`.
 pub struct DrawerSurfaceData {
     pub drawer_id: String,
-    pub anchor: Mutex<Option<AnchorSpec>>,
+    pub anchor: Mutex<Option<(AnchorSpec, (i32, i32))>>,
 }
 
 /// Per-token state attached to a `zlr_siding_token_v1`.
@@ -183,48 +186,54 @@ impl Dispatch<ZlrDrawerSurfaceV1, DrawerSurfaceData> for State {
                     WEnum::Value(zlr_drawer_surface_v1::Edge::Right) => DrawerEdge::Right,
                     _ => DrawerEdge::Top,
                 };
-                let (output_width, output_height) = state
+                let (output_origin, output_width, output_height) = state
                     .niri
                     .global_space
                     .outputs()
                     .find(|o| output_name.as_deref().is_none_or(|name| o.name() == name))
-                    .and_then(|o| o.current_mode())
-                    .map(|m| (m.size.w.max(1), m.size.h.max(1)))
-                    .unwrap_or((2560, 1440));
-                *data.anchor.lock().unwrap() = Some(AnchorSpec {
-                    edge,
-                    icon_x,
-                    icon_y,
-                    icon_width,
-                    icon_height,
-                    inset,
-                    output_width,
-                    output_height,
-                    drawer_width: 380,
-                    drawer_height: 420,
-                });
+                    .and_then(|o| state.niri.global_space.output_geometry(o))
+                    .map(|g| ((g.loc.x, g.loc.y), g.size.w.max(1), g.size.h.max(1)))
+                    .unwrap_or(((0, 0), 2560, 1440));
+                *data.anchor.lock().unwrap() = Some((
+                    AnchorSpec {
+                        edge,
+                        icon_x,
+                        icon_y,
+                        icon_width,
+                        icon_height,
+                        inset,
+                        output_width,
+                        output_height,
+                        drawer_width: 380,
+                        drawer_height: 420,
+                    },
+                    output_origin,
+                ));
             }
             zlr_drawer_surface_v1::Request::SetBackdrop { .. }
             | zlr_drawer_surface_v1::Request::SetSpring { .. } => {}
             zlr_drawer_surface_v1::Request::Open => {
-                let spec = data.anchor.lock().unwrap().unwrap_or(AnchorSpec {
-                    edge: DrawerEdge::Top,
-                    icon_x: 16,
-                    icon_y: 0,
-                    icon_width: 32,
-                    icon_height: 36,
-                    inset: 6,
-                    output_width: 2560,
-                    output_height: 1440,
-                    drawer_width: 380,
-                    drawer_height: 420,
-                });
+                let (spec, output_origin) = data.anchor.lock().unwrap().unwrap_or((
+                    AnchorSpec {
+                        edge: DrawerEdge::Top,
+                        icon_x: 16,
+                        icon_y: 0,
+                        icon_width: 32,
+                        icon_height: 36,
+                        inset: 6,
+                        output_width: 2560,
+                        output_height: 1440,
+                        drawer_width: 380,
+                        drawer_height: 420,
+                    },
+                    (0, 0),
+                ));
                 let rect = compute_drawer_rect(spec);
-                let (serial, displaced) = state
-                    .niri
-                    .roadbed
-                    .drawers
-                    .open_drawer(data.drawer_id.clone(), rect);
+                let (serial, displaced) = state.niri.roadbed.drawers.open_drawer(
+                    data.drawer_id.clone(),
+                    rect,
+                    output_origin,
+                );
                 if let Some(prev_id) = displaced {
                     if let Some(prev_surf) = state.niri.roadbed.drawer_surfaces.get(&prev_id) {
                         if prev_surf.is_alive() {
@@ -403,18 +412,30 @@ impl Dispatch<ZlrAttentionManagerV1, ()> for State {
     ) {
         if let zlr_attention_manager_v1::Request::CreateAttentionSurface {
             id,
-            surface: _,
+            surface,
             reason,
         } = request
         {
             let surface_id = state.niri.roadbed.next_attention_id;
             state.niri.roadbed.next_attention_id += 1;
-            let handle = data_init.init(id, AttentionSurfaceData { surface_id, reason });
+            let handle = data_init.init(
+                id,
+                AttentionSurfaceData {
+                    surface_id,
+                    surface: surface.clone(),
+                    reason,
+                },
+            );
             state
                 .niri
                 .roadbed
                 .attention_surfaces
                 .insert(surface_id, handle);
+            state
+                .niri
+                .roadbed
+                .attention_wl_surfaces
+                .insert(surface_id, surface);
         }
     }
 }
@@ -431,15 +452,22 @@ impl Dispatch<ZlrAttentionSurfaceV1, AttentionSurfaceData> for State {
     ) {
         match request {
             zlr_attention_surface_v1::Request::BeginGrab => {
-                let exe_name = client
+                let exe_path = client
                     .get_data::<ClientState>()
-                    .and_then(|c| c.peer_exe_name.as_deref());
+                    .and_then(|c| c.peer_exe_path.as_deref());
                 match state.niri.roadbed.trust.begin_session(
                     data.surface_id,
-                    exe_name,
+                    exe_path,
                     data.reason.clone(),
                 ) {
                     Ok(session) => {
+                        state
+                            .niri
+                            .roadbed
+                            .attention_wl_surfaces
+                            .insert(data.surface_id, data.surface.clone());
+                        state.niri.roadbed_sync_privacy_all();
+                        state.update_keyboard_focus();
                         resource.granted(session.nonce);
                         state.niri.queue_redraw_all();
                     }
@@ -452,7 +480,9 @@ impl Dispatch<ZlrAttentionSurfaceV1, AttentionSurfaceData> for State {
                     Err(TrustError::UnauthorizedClient(bin)) => {
                         resource.denied(
                             zlr_attention_surface_v1::Error::UnauthorizedClient,
-                            format!("client binary '{bin}' is not in trust allow_bins"),
+                            format!(
+                                "client binary '{bin}' is not authorized for Trusted Attention"
+                            ),
                         );
                     }
                     Err(TrustError::AlreadyActive(holder)) => {
@@ -465,16 +495,30 @@ impl Dispatch<ZlrAttentionSurfaceV1, AttentionSurfaceData> for State {
             }
             zlr_attention_surface_v1::Request::EndGrab => {
                 if state.niri.roadbed.trust.end_session(data.surface_id) {
+                    state.niri.roadbed.clear_trust_badge();
+                    state.niri.roadbed_sync_privacy_all();
+                    state.update_keyboard_focus();
                     state.niri.queue_redraw_all();
                 }
             }
             zlr_attention_surface_v1::Request::Destroy => {
-                state.niri.roadbed.trust.end_session(data.surface_id);
+                let ended = state.niri.roadbed.trust.end_session(data.surface_id);
                 state
                     .niri
                     .roadbed
                     .attention_surfaces
                     .remove(&data.surface_id);
+                state
+                    .niri
+                    .roadbed
+                    .attention_wl_surfaces
+                    .remove(&data.surface_id);
+                if ended {
+                    state.niri.roadbed.clear_trust_badge();
+                    state.niri.roadbed_sync_privacy_all();
+                    state.update_keyboard_focus();
+                    state.niri.queue_redraw_all();
+                }
             }
             _ => {}
         }
@@ -560,25 +604,19 @@ impl Dispatch<ZlrPrivacySurfaceV1, PrivacySurfaceData> for State {
                 WEnum::Value(m) => RedactionMode::from_u32(m as u32),
                 WEnum::Unknown(v) => RedactionMode::from_u32(v),
             };
-            if let Some((mapped, _)) = state.niri.layout.find_window_and_output_mut(&data.surface) {
-                let wid = mapped.id().get();
-                state.niri.roadbed.privacy.set_window_override(wid, mode);
-                let block_out = match mode {
-                    RedactionMode::None => None,
-                    RedactionMode::SolidNord | RedactionMode::HeavyBlur => {
-                        Some(niri_config::BlockOutFrom {
-                            target: niri_config::BlockOutTarget::ScreenCapture,
-                            kind: niri_config::BlockOutKind::Fill,
-                        })
-                    }
-                    RedactionMode::Omit => Some(niri_config::BlockOutFrom {
-                        target: niri_config::BlockOutTarget::ScreenCapture,
-                        kind: niri_config::BlockOutKind::Hide,
-                    }),
+            // Store on the wl_surface data_map so pre-map tags survive initial map and unmap/remap.
+            with_states(&data.surface, |states| {
+                let priv_data = states
+                    .data_map
+                    .get_or_insert(RoadbedSurfacePrivacy::default);
+                *priv_data.0.lock().unwrap() = if mode == RedactionMode::None {
+                    None
+                } else {
+                    Some(mode)
                 };
-                mapped.set_roadbed_block_out(block_out);
-                state.niri.queue_redraw_all();
-            }
+            });
+            state.niri.roadbed_sync_privacy_all();
+            state.niri.queue_redraw_all();
         }
     }
 }
@@ -709,13 +747,16 @@ impl Dispatch<ZlrPbpManagerV1, ()> for State {
         _data_init: &mut DataInit<'_, Self>,
     ) {
         match request {
-            zlr_pbp_manager_v1::Request::SetMode { mode } => {
-                let mode = match mode {
-                    WEnum::Value(m) => TopologyMode::from_u32(m as u32),
-                    WEnum::Unknown(v) => TopologyMode::from_u32(v),
-                };
-                state.niri.roadbed.pbp.set_mode(mode);
-                state.niri.queue_redraw_all();
+            zlr_pbp_manager_v1::Request::SetMode { mode: _ } => {
+                // Virtual spanning modes are Phase 2 scaffolding; report the actual active mode.
+                let pbp = &state.niri.roadbed.pbp;
+                resource.state(
+                    zlr_pbp_manager_v1::TopologyMode::Dual,
+                    pbp.primary_output.clone(),
+                    pbp.secondary_output.clone(),
+                    pbp.physical_width_mm,
+                    pbp.physical_height_mm,
+                );
             }
             zlr_pbp_manager_v1::Request::QueryState => {
                 let pbp = &state.niri.roadbed.pbp;
@@ -735,24 +776,19 @@ impl Dispatch<ZlrPbpManagerV1, ()> for State {
                 );
             }
             zlr_pbp_manager_v1::Request::BeginOutputTx => {
-                let tx_id = state.niri.roadbed.pbp.begin_tx();
-                resource.tx_result(tx_id, 1, String::from("transaction started"));
+                resource.tx_result(
+                    0,
+                    0,
+                    String::from("atomic output transactions are not implemented in v0.1.0"),
+                );
             }
-            zlr_pbp_manager_v1::Request::CommitOutputTx { tx_id } => {
-                match state.niri.roadbed.pbp.commit_tx(tx_id) {
-                    Ok(mode) => {
-                        resource.tx_result(tx_id, 1, format!("committed {}", mode.as_str()));
-                    }
-                    Err(msg) => resource.tx_result(tx_id, 0, msg),
-                }
-            }
-            zlr_pbp_manager_v1::Request::RollbackOutputTx { tx_id } => {
-                match state.niri.roadbed.pbp.rollback_tx(tx_id) {
-                    Ok(mode) => {
-                        resource.tx_result(tx_id, 1, format!("rolled back to {}", mode.as_str()));
-                    }
-                    Err(msg) => resource.tx_result(tx_id, 0, msg),
-                }
+            zlr_pbp_manager_v1::Request::CommitOutputTx { tx_id }
+            | zlr_pbp_manager_v1::Request::RollbackOutputTx { tx_id } => {
+                resource.tx_result(
+                    tx_id,
+                    0,
+                    String::from("atomic output transactions are not implemented in v0.1.0"),
+                );
             }
             zlr_pbp_manager_v1::Request::Destroy => {}
             _ => {}

@@ -201,22 +201,57 @@ impl CompositorHandler for State {
                     let app_id = crate::utils::with_toplevel_role(mapped.toplevel(), |role| {
                         role.app_id.clone().unwrap_or_default()
                     });
+                    let title = crate::utils::with_toplevel_role(mapped.toplevel(), |role| {
+                        role.title.clone().unwrap_or_default()
+                    });
+                    let pid = mapped.credentials().map(|c| c.pid).unwrap_or(0);
+
+                    // Redeem a single-use Siding spawn token from /proc/<pid>/environ if present.
+                    let siding_token = if self.niri.roadbed.siding.enabled && pid > 0 {
+                        read_siding_token_from_proc(pid)
+                            .and_then(|tok| self.niri.roadbed.siding.redeem_token(&tok))
+                    } else {
+                        None
+                    };
+                    let siding_ws_id = if self.niri.roadbed.siding.enabled {
+                        let ws_name = self.niri.roadbed.siding.workspace_name.clone();
+                        self.niri
+                            .layout
+                            .find_workspace_by_name(&ws_name)
+                            .map(|(_, ws)| ws.id())
+                    } else {
+                        None
+                    };
+                    let effective_workspace_id = if siding_token.is_some() {
+                        siding_ws_id.or(workspace_id)
+                    } else {
+                        workspace_id
+                    };
+                    let is_siding_target = siding_token.is_some()
+                        || (siding_ws_id.is_some() && effective_workspace_id == siding_ws_id);
+                    let effective_activate = if is_siding_target
+                        && self.niri.roadbed.siding.focus_steal_immunity
+                        && !self.niri.roadbed.viewing_siding
+                    {
+                        ActivateWindow::No
+                    } else {
+                        activate
+                    };
+
+                    // Apply persistent per-wl_surface privacy tag or app_id policy.
                     let mode = self
                         .niri
-                        .roadbed
-                        .privacy
-                        .policy_for_window(mapped.id().get(), &app_id);
-                    if let Some(block_out) =
-                        crate::roadbed::RoadbedState::redaction_to_block_out(mode)
-                    {
-                        mapped.set_roadbed_block_out(Some(block_out));
-                    }
+                        .roadbed_effective_redaction(mapped.toplevel().wl_surface(), &app_id);
+                    mapped.set_roadbed_block_out(
+                        crate::roadbed::RoadbedState::redaction_to_block_out(mode),
+                    );
+                    let mapped_id = mapped.id().get();
                     let window = mapped.window.clone();
 
                     let target = if let Some(p) = &parent {
                         // Open dialogs next to their parent window.
                         AddWindowTarget::NextTo(p)
-                    } else if let Some(id) = workspace_id {
+                    } else if let Some(id) = effective_workspace_id {
                         AddWindowTarget::Workspace(id)
                     } else if let Some(output) = &output {
                         AddWindowTarget::Output(output)
@@ -230,9 +265,44 @@ impl CompositorHandler for State {
                         height,
                         is_full_width,
                         is_floating,
-                        activate,
+                        effective_activate,
                     );
                     let output = output.cloned();
+
+                    // Register window with Siding if it redeemed a token or landed on the Siding workspace.
+                    let landed_on_siding = siding_token.is_some()
+                        || self
+                            .niri
+                            .layout
+                            .find_window_and_output(surface)
+                            .and_then(|(m, _)| {
+                                self.niri
+                                    .layout
+                                    .workspaces()
+                                    .find(|(_, _, ws)| ws.windows().any(|w| w.id() == m.id()))
+                                    .and_then(|(_, _, ws)| ws.name().cloned())
+                            })
+                            .is_some_and(|n| n == self.niri.roadbed.siding.workspace_name);
+                    if self.niri.roadbed.siding.enabled && landed_on_siding {
+                        let (label, target_hz, muted) = if let Some(tok) = siding_token {
+                            (tok.label, tok.target_hz, tok.muted)
+                        } else {
+                            (app_id.clone(), self.niri.roadbed.siding.default_hz, false)
+                        };
+                        self.niri
+                            .roadbed
+                            .siding
+                            .register_window(roadbed_siding::SidingWindow {
+                                window_id: mapped_id,
+                                label,
+                                app_id,
+                                title,
+                                real_pid: pid,
+                                target_hz,
+                                muted,
+                                frame_seq: 0,
+                            });
+                    }
 
                     // The window state cannot contain Fullscreen and Maximized at once. Therefore,
                     // if the window ended up fullscreen, then we only know that it is also
@@ -307,6 +377,8 @@ impl CompositorHandler for State {
                         .stop_casts_for_target(CastTarget::Window { id: id.get() });
 
                     self.niri.window_mru_ui.remove_window(id);
+                    self.niri.roadbed.siding.remove_window(id.get());
+                    self.niri.roadbed.siding_handles.remove(&id.get());
                     self.niri.layout.remove_window(&window, transaction.clone());
                     self.add_default_dmabuf_pre_commit_hook(surface);
 
@@ -602,4 +674,17 @@ impl State {
             error!("tried to remove dmabuf pre-commit hook but there was none");
         }
     }
+}
+
+fn read_siding_token_from_proc(pid: i32) -> Option<String> {
+    let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    for entry in raw.split(|&b| b == 0) {
+        if let Some(val) = entry.strip_prefix(b"ROADBED_SIDING_TOKEN=") {
+            let s = std::str::from_utf8(val).ok()?.trim();
+            if !s.is_empty() {
+                return Some(s.to_owned());
+            }
+        }
+    }
+    None
 }

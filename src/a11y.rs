@@ -272,6 +272,8 @@ impl Niri {
 
     fn a11y_focus(&self) -> NodeId {
         match self.keyboard_focus {
+            KeyboardFocus::LockScreen { .. } => ID_ROOT,
+            KeyboardFocus::TrustedAttention { .. } => ID_ROOT,
             KeyboardFocus::ScreenshotUi => ID_SCREENSHOT_UI,
             KeyboardFocus::ExitConfirmDialog => ID_EXIT_CONFIRM_DIALOG,
             KeyboardFocus::Overview => ID_OVERVIEW,
