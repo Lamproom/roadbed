@@ -38,6 +38,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libdrm-dev \
       libglib2.0-dev \
       libgtk-4-dev \
+      libadwaita-1-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Ubuntu 24.04 ships libdisplay-info 0.1.1; build 0.4.0 once from source.
