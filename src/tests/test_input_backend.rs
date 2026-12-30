@@ -1,6 +1,6 @@
 use smithay::backend::input::{
-    Device, DeviceCapability, Event, InputBackend, InputTime, KeyState, KeyboardKeyEvent, Keycode,
-    UnusedEvent,
+    ButtonState, Device, DeviceCapability, Event, InputBackend, InputTime, KeyState,
+    KeyboardKeyEvent, Keycode, PointerButtonEvent, UnusedEvent,
 };
 use smithay::output::Output;
 
@@ -18,12 +18,18 @@ pub struct TestKeyboardKeyEvent {
     pub count: u32,
 }
 
+pub struct TestPointerButtonEvent {
+    pub time: InputTime,
+    pub code: u32,
+    pub state: ButtonState,
+}
+
 impl InputBackend for TestInputBackend {
     type Device = TestInputDevice;
 
     type KeyboardKeyEvent = TestKeyboardKeyEvent;
     type PointerAxisEvent = UnusedEvent;
-    type PointerButtonEvent = UnusedEvent;
+    type PointerButtonEvent = TestPointerButtonEvent;
     type PointerMotionEvent = UnusedEvent;
     type PointerMotionAbsoluteEvent = UnusedEvent;
 
@@ -64,7 +70,10 @@ impl Device for TestInputDevice {
     }
 
     fn has_capability(&self, capability: DeviceCapability) -> bool {
-        matches!(capability, DeviceCapability::Keyboard)
+        matches!(
+            capability,
+            DeviceCapability::Keyboard | DeviceCapability::Pointer
+        )
     }
 
     fn usb_id(&self) -> Option<(u32, u32)> {
@@ -103,5 +112,25 @@ impl KeyboardKeyEvent<TestInputBackend> for TestKeyboardKeyEvent {
 
     fn count(&self) -> u32 {
         self.count
+    }
+}
+
+impl Event<TestInputBackend> for TestPointerButtonEvent {
+    fn time(&self) -> InputTime {
+        self.time
+    }
+
+    fn device(&self) -> <TestInputBackend as InputBackend>::Device {
+        TestInputDevice
+    }
+}
+
+impl PointerButtonEvent<TestInputBackend> for TestPointerButtonEvent {
+    fn button_code(&self) -> u32 {
+        self.code
+    }
+
+    fn state(&self) -> ButtonState {
+        self.state
     }
 }

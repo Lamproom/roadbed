@@ -1,16 +1,27 @@
 use std::path::Path;
+use std::sync::atomic::Ordering;
 
 use niri_config::{BlockOutKind, BlockOutTarget, Config};
 use roadbed_siding::{compute_drawer_rect, AnchorSpec, DrawerEdge};
-use roadbed_trust::RedactionMode;
+use roadbed_trust::{ExeIdentity, RedactionMode};
+use smithay::backend::input::{ButtonState, InputEvent, InputTime, KeyState, Keycode};
+use smithay::input::pointer::MotionEvent;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface as ServerWlSurface;
+use smithay::reexports::wayland_server::Resource as _;
+use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 use smithay::wayland::compositor::with_states;
-use wayland_client::protocol::wl_pointer;
+use smithay::wayland::input_method::InputMethodSeat as _;
+use wayland_client::protocol::{wl_keyboard, wl_pointer};
+use wayland_client::Proxy as _;
 
-use super::client::ClientId;
+use super::client::{ClientId, KeyboardEvent, SyncData};
 use super::*;
-use crate::layout::LayoutElement as _;
+use crate::layout::{ActivateWindow, LayoutElement as _};
 use crate::niri::KeyboardFocus;
 use crate::roadbed::RoadbedSurfacePrivacy;
+use crate::tests::test_input_backend::{
+    TestInputBackend, TestKeyboardKeyEvent, TestPointerButtonEvent,
+};
 
 fn map_window(
     f: &mut Fixture,
@@ -159,17 +170,25 @@ fn trusted_attention_grabs_focus_isolates_pointer_and_blocks_virtual_press() {
         .wl_surface()
         .clone();
 
-    // Production default rejects non-root / unlisted binaries (S6).
-    let fake_bin = Path::new("/tmp/broker-dialog");
+    // Production default rejects non-root / unlisted binaries (S6 / N3).
+    let fake_bin = ExeIdentity {
+        path: Path::new("/tmp/broker-dialog").to_path_buf(),
+        dev: 1,
+        ino: 2,
+        uid: 1000,
+        mode: 0o100755,
+        is_file: true,
+    };
     assert!(f
         .niri()
         .roadbed
         .trust
-        .begin_session(99, Some(fake_bin), "spoof".into())
+        .begin_session(99, Some(&fake_bin), "spoof".into())
         .is_err());
 
     // Start valid grab (using test helper for root-ownership check).
     let exe = std::env::current_exe().unwrap();
+    let exe_id = ExeIdentity::from_path(&exe).unwrap();
     f.niri()
         .roadbed
         .trust
@@ -182,14 +201,14 @@ fn trusted_attention_grabs_focus_isolates_pointer_and_blocks_virtual_press() {
         .niri()
         .roadbed
         .trust
-        .begin_session(42, Some(&exe), "YubiKey touch".into())
+        .begin_session(42, Some(&exe_id), "YubiKey touch".into())
         .unwrap();
     f.niri()
         .roadbed
         .attention_wl_surfaces
         .insert(session.surface_id, trust_wl.clone());
-    f.niri().roadbed_sync_privacy_all();
-    f.niri_state().update_keyboard_focus();
+    f.niri().roadbed.skip_missing_trust_handle = true;
+    f.niri_state().enter_roadbed_trust_grab();
 
     assert!(matches!(
         &f.niri().keyboard_focus,
@@ -226,6 +245,249 @@ fn trusted_attention_grabs_focus_isolates_pointer_and_blocks_virtual_press() {
         f.niri().keyboard_focus,
         KeyboardFocus::TrustedAttention { .. }
     ));
+}
+
+#[test]
+fn trusted_attention_bypasses_ime_grab_and_blocks_ime_virtual_input() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let id_a = f.add_client();
+    let surface_a = map_window(&mut f, id_a, Some("trust-ui"));
+    let trust_wl = f
+        .niri()
+        .layout
+        .windows()
+        .next()
+        .unwrap()
+        .1
+        .toplevel()
+        .wl_surface()
+        .clone();
+
+    // Unrestricted client B takes the zwp_input_method_v2 keyboard grab and creates a virtual keyboard.
+    let id_b = f.add_client();
+    let _grab = f.client(id_b).state.grab_input_method_keyboard();
+    let vk = f.client(id_b).state.virtual_keyboard();
+    let devnull = std::fs::File::open("/dev/null").unwrap();
+    use std::os::fd::AsFd as _;
+    vk.keymap(
+        wl_keyboard::KeymapFormat::NoKeymap as u32,
+        devnull.as_fd(),
+        0,
+    );
+    f.roundtrip(id_b);
+    assert!(f.niri().seat.input_method().keyboard_grabbed());
+
+    // Enter Trusted Attention on client A.
+    let exe = std::env::current_exe().unwrap();
+    let exe_id = ExeIdentity::from_path(&exe).unwrap();
+    f.niri()
+        .roadbed
+        .trust
+        .set_allow_bins(vec![exe.display().to_string()]);
+    f.niri()
+        .roadbed
+        .trust
+        .set_require_root_owned_for_tests(false);
+    let session = f
+        .niri()
+        .roadbed
+        .trust
+        .begin_session(77, Some(&exe_id), "passphrase".into())
+        .unwrap();
+    f.niri()
+        .roadbed
+        .attention_wl_surfaces
+        .insert(session.surface_id, trust_wl);
+    f.niri().roadbed.skip_missing_trust_handle = true;
+    f.niri_state().enter_roadbed_trust_grab();
+    f.roundtrip(id_a);
+    let _ = f
+        .client(id_a)
+        .state
+        .recent_keyboard_events(&surface_a)
+        .count();
+
+    // Physical key press/release must bypass client B's IME grab and reach client A (N1).
+    let state = f.niri_state();
+    state.process_input_event(InputEvent::<TestInputBackend>::Keyboard {
+        event: TestKeyboardKeyEvent {
+            time: InputTime::from_micros(100),
+            code: Keycode::new(38),
+            state: KeyState::Pressed,
+            count: 1,
+        },
+    });
+    state.process_input_event(InputEvent::<TestInputBackend>::Keyboard {
+        event: TestKeyboardKeyEvent {
+            time: InputTime::from_micros(200),
+            code: Keycode::new(38),
+            state: KeyState::Released,
+            count: 2,
+        },
+    });
+    f.roundtrip(id_a);
+    f.roundtrip(id_b);
+
+    assert!(
+        f.client(id_b).state.ime_grab_keys.is_empty(),
+        "IME grab sniffed physical keys during Trust"
+    );
+    let a_keys: Vec<_> = f
+        .client(id_a)
+        .state
+        .recent_keyboard_events(&surface_a)
+        .filter(|e| matches!(e, KeyboardEvent::Key { key: 30, .. }))
+        .collect();
+    assert_eq!(a_keys.len(), 2, "Trust surface missed physical keys");
+
+    // IME virtual keyboard press, latched, locked, and group modifiers must all be blocked (N1/N5).
+    vk.key(1, 30, wl_keyboard::KeyState::Pressed as u32);
+    vk.modifiers(0, 1, 0, 0);
+    vk.modifiers(0, 0, 2, 0);
+    vk.modifiers(0, 0, 0, 1);
+    // Clearing modifiers and releasing keys must pass through without incrementing blocked count.
+    vk.modifiers(0, 0, 0, 0);
+    vk.key(2, 30, wl_keyboard::KeyState::Released as u32);
+    f.roundtrip(id_b);
+    f.roundtrip(id_a);
+
+    assert_eq!(f.niri().roadbed.trust.blocked_synthetic_inputs(), 4);
+    let injected_keys = f
+        .client(id_a)
+        .state
+        .recent_keyboard_events(&surface_a)
+        .filter(|e| {
+            matches!(
+                e,
+                KeyboardEvent::Key {
+                    key: 30,
+                    state: wl_keyboard::KeyState::Pressed,
+                }
+            )
+        })
+        .count();
+    assert_eq!(injected_keys, 0);
+
+    // After Trust ends, physical keys go to the IME grab again.
+    assert!(f.niri().roadbed.trust.end_session(77));
+    f.niri().roadbed.clear_trust_badge();
+    f.niri_state().update_keyboard_focus();
+    let state = f.niri_state();
+    state.process_input_event(InputEvent::<TestInputBackend>::Keyboard {
+        event: TestKeyboardKeyEvent {
+            time: InputTime::from_micros(300),
+            code: Keycode::new(38),
+            state: KeyState::Pressed,
+            count: 3,
+        },
+    });
+    f.roundtrip(id_b);
+    assert_eq!(f.client(id_b).state.ime_grab_keys.len(), 1);
+}
+
+#[test]
+fn trusted_attention_blocks_background_clicks_pins_output_and_paces_bare_surface() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    f.add_output(2, (1920, 1080));
+    let out1 = f.niri_output(1);
+    let id = f.add_client();
+    let _bg = map_window(&mut f, id, Some("kitty"));
+
+    // Create a bare wl_surface with no xdg or layer role and request a frame callback.
+    let frame_done = std::sync::Arc::new(SyncData::default());
+    let bare = {
+        let client = f.client(id);
+        let bare = client.state.create_surface();
+        let buf =
+            client
+                .state
+                .spbm
+                .as_ref()
+                .unwrap()
+                .create_u32_rgba_buffer(0, 0, 0, 0, &client.qh, ());
+        bare.attach(Some(&buf), 0, 0);
+        bare.frame(&client.qh, frame_done.clone());
+        bare.commit();
+        bare
+    };
+    f.roundtrip(id);
+
+    let dh = f.niri().display_handle.clone();
+    let srv_client = f
+        .niri()
+        .layout
+        .windows()
+        .next()
+        .unwrap()
+        .1
+        .toplevel()
+        .wl_surface()
+        .client()
+        .unwrap();
+    let srv_bare: ServerWlSurface = srv_client
+        .object_from_protocol_id(&dh, bare.id().protocol_id())
+        .expect("server bare wl_surface");
+
+    // Start Trust pinned to output 1.
+    f.niri_focus_output(1);
+    let exe = std::env::current_exe().unwrap();
+    let exe_id = ExeIdentity::from_path(&exe).unwrap();
+    f.niri()
+        .roadbed
+        .trust
+        .set_allow_bins(vec![exe.display().to_string()]);
+    f.niri()
+        .roadbed
+        .trust
+        .set_require_root_owned_for_tests(false);
+    let session = f
+        .niri()
+        .roadbed
+        .trust
+        .begin_session(88, Some(&exe_id), "sudo".into())
+        .unwrap();
+    f.niri()
+        .roadbed
+        .attention_wl_surfaces
+        .insert(session.surface_id, srv_bare);
+    f.niri().roadbed.skip_missing_trust_handle = true;
+    f.niri_state().enter_roadbed_trust_grab();
+
+    // Background window and workspace hit tests must return None during Trust (N2).
+    assert!(f.niri().window_under(Point::from((100., 100.))).is_none());
+    assert!(f
+        .niri()
+        .workspace_under(false, Point::from((100., 100.)))
+        .is_none());
+
+    // Physical click on output 2 must NOT shift active_output or move the pinned Trust prompt (N2).
+    let pointer = f.niri().seat.get_pointer().unwrap();
+    let state = f.niri_state();
+    pointer.motion(
+        state,
+        None,
+        &MotionEvent {
+            location: Point::<f64, Logical>::from((2500., 500.)),
+            serial: SERIAL_COUNTER.next_serial(),
+            time: InputTime::from_micros(100),
+        },
+    );
+    state.process_input_event(InputEvent::<TestInputBackend>::PointerButton {
+        event: TestPointerButtonEvent {
+            time: InputTime::from_micros(110),
+            code: 0x110,
+            state: ButtonState::Pressed,
+        },
+    });
+    assert_eq!(f.niri().layout.active_output(), Some(&out1));
+    assert_eq!(f.niri().roadbed_trust_output(), Some(&out1));
+
+    // Frame callback on bare Trust wl_surface must fire when output 1 sends frame callbacks (N6).
+    f.niri().send_frame_callbacks(&out1, true);
+    f.roundtrip(id);
+    assert!(frame_done.done.load(Ordering::Relaxed));
 }
 
 #[test]
@@ -269,6 +531,58 @@ window-rule {
     win2.commit();
     f.double_roundtrip(id);
     assert!(f.niri().roadbed.siding.windows().is_empty());
+}
+
+#[test]
+fn siding_skips_pacing_when_visible_and_unregisters_when_promoted() {
+    let cfg = Config::parse(
+        Path::new("test.kdl"),
+        r#"
+workspace "1"
+workspace "10"
+window-rule {
+    match app-id="godot"
+    open-on-workspace "10"
+}
+"#,
+    )
+    .config
+    .unwrap();
+    let mut f = Fixture::with_config(cfg);
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+
+    let _main = map_window(&mut f, id, Some("kitty"));
+    let _godot = map_window(&mut f, id, Some("godot"));
+    assert!(!f.niri().is_viewing_roadbed_siding());
+    let wid = f.niri().roadbed.siding.windows()[0].window_id;
+
+    // Switch to workspace "10" (idx 1): viewing Siding must skip synthetic pacing (N4).
+    f.niri().layout.switch_workspace_down(false);
+    assert!(f.niri().is_viewing_roadbed_siding());
+    let _ = f.niri().send_roadbed_siding_frames();
+    assert_eq!(f.niri().roadbed.siding.windows()[0].frame_seq, 0);
+
+    // Promote the window back to workspace "1" (idx 0) and refresh layout (N4).
+    let win = f
+        .niri()
+        .layout
+        .windows()
+        .find(|m| m.1.id().get() == wid)
+        .unwrap()
+        .1
+        .window
+        .clone();
+    f.niri()
+        .layout
+        .move_to_workspace(Some(&win), 0, ActivateWindow::No);
+    f.niri().layout.switch_workspace_up(false);
+    f.niri().refresh_layout();
+    assert!(f.niri().roadbed.siding.windows().is_empty());
+    assert_eq!(
+        f.niri().roadbed.siding.check_focus_request(wid, false),
+        roadbed_siding::FocusDecision::Allow
+    );
 }
 
 #[test]

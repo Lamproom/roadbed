@@ -38,6 +38,13 @@ use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_surface::{self, WlSurface};
 use wayland_client::{Connection, Dispatch, Proxy as _, QueueHandle};
+use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_keyboard_grab_v2::{
+    self, ZwpInputMethodKeyboardGrabV2,
+};
+use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_manager_v2::ZwpInputMethodManagerV2;
+use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::ZwpInputMethodV2;
+use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
+use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
 
 use crate::protocols::raw::xx_hotkey::v1::client::xx_hotkey_manager_v1::{self, XxHotkeyManagerV1};
 use crate::protocols::raw::xx_hotkey::v1::client::xx_hotkey_v1::{self, XxHotkeyV1};
@@ -69,6 +76,12 @@ pub struct State {
     pub viewporter: Option<WpViewporter>,
     pub ksim: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
     pub hotkey_manager: Option<XxHotkeyManagerV1>,
+    pub input_method_manager: Option<ZwpInputMethodManagerV2>,
+    pub input_method: Option<ZwpInputMethodV2>,
+    pub input_method_grab: Option<ZwpInputMethodKeyboardGrabV2>,
+    pub ime_grab_keys: Vec<(u32, wl_keyboard::KeyState)>,
+    pub virtual_keyboard_manager: Option<ZwpVirtualKeyboardManagerV1>,
+    pub virtual_keyboard: Option<ZwpVirtualKeyboardV1>,
 
     pub hotkey_events: Vec<HotkeyEvent>,
     pub hotkey_events_looked_at: usize,
@@ -295,6 +308,12 @@ impl Client {
             viewporter: None,
             ksim: None,
             hotkey_manager: None,
+            input_method_manager: None,
+            input_method: None,
+            input_method_grab: None,
+            ime_grab_keys: Vec::new(),
+            virtual_keyboard_manager: None,
+            virtual_keyboard: None,
             hotkey_events: Vec::new(),
             hotkey_events_looked_at: 0,
             windows: Vec::new(),
@@ -507,6 +526,30 @@ impl State {
         let pointer = manager.create_virtual_pointer(None, &self.qh, ());
         self.virtual_pointer = Some(pointer.clone());
         pointer
+    }
+
+    pub fn grab_input_method_keyboard(&mut self) -> ZwpInputMethodKeyboardGrabV2 {
+        if let Some(grab) = &self.input_method_grab {
+            return grab.clone();
+        }
+        let mgr = self.input_method_manager.as_ref().unwrap();
+        let seat = self.seats.keys().next().unwrap();
+        let im = mgr.get_input_method(seat, &self.qh, ());
+        let grab = im.grab_keyboard(&self.qh, ());
+        self.input_method = Some(im);
+        self.input_method_grab = Some(grab.clone());
+        grab
+    }
+
+    pub fn virtual_keyboard(&mut self) -> ZwpVirtualKeyboardV1 {
+        if let Some(vk) = &self.virtual_keyboard {
+            return vk.clone();
+        }
+        let mgr = self.virtual_keyboard_manager.as_ref().unwrap();
+        let seat = self.seats.keys().next().unwrap();
+        let vk = mgr.create_virtual_keyboard(seat, &self.qh, ());
+        self.virtual_keyboard = Some(vk.clone());
+        vk
     }
 }
 
@@ -747,6 +790,12 @@ impl Dispatch<WlRegistry, ()> for State {
                 } else if interface == XxHotkeyManagerV1::interface().name {
                     let version = min(version, XxHotkeyManagerV1::interface().version);
                     state.hotkey_manager = Some(registry.bind(name, version, qh, ()));
+                } else if interface == ZwpInputMethodManagerV2::interface().name {
+                    let version = min(version, ZwpInputMethodManagerV2::interface().version);
+                    state.input_method_manager = Some(registry.bind(name, version, qh, ()));
+                } else if interface == ZwpVirtualKeyboardManagerV1::interface().name {
+                    let version = min(version, ZwpVirtualKeyboardManagerV1::interface().version);
+                    state.virtual_keyboard_manager = Some(registry.bind(name, version, qh, ()));
                 }
 
                 let global = Global {
@@ -1170,5 +1219,32 @@ impl Dispatch<XxHotkeyV1, ()> for State {
             xx_hotkey_v1::Event::Released { .. } => HotkeyEvent::Released,
         };
         state.hotkey_events.push(event);
+    }
+}
+
+wayland_client::delegate_noop!(State: ZwpInputMethodManagerV2);
+wayland_client::delegate_noop!(State: ignore ZwpInputMethodV2);
+wayland_client::delegate_noop!(State: ZwpVirtualKeyboardManagerV1);
+wayland_client::delegate_noop!(State: ZwpVirtualKeyboardV1);
+
+impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for State {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpInputMethodKeyboardGrabV2,
+        event: <ZwpInputMethodKeyboardGrabV2 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        if let zwp_input_method_keyboard_grab_v2::Event::Key {
+            key,
+            state: key_state,
+            ..
+        } = event
+        {
+            if let Ok(ks) = key_state.into_result() {
+                state.ime_grab_keys.push((key, ks));
+            }
+        }
     }
 }
