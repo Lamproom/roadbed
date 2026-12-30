@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use niri_config::Roadbed as RoadbedConfig;
+use roadbed_fx::FxEngine;
 use roadbed_oled::OledCareEngine;
 use roadbed_pbp::{PbpEngine, TopologyMode};
 use roadbed_proto::server::attention::zlr_attention_surface_v1::ZlrAttentionSurfaceV1;
@@ -32,6 +33,8 @@ pub struct RoadbedState {
     pub pbp: PbpEngine,
     /// Project/Waybill-bound Track registry and session profile orchestration.
     pub tracks: TrackRegistry,
+    /// Hyprland-parity hierarchical animation tree, focus choreography, and shader settings.
+    pub fx: FxEngine,
     /// Bound `zlr_drawer_surface_v1` handles keyed by suite drawer id.
     pub drawer_surfaces: HashMap<String, ZlrDrawerSurfaceV1>,
     /// Bound `zlr_siding_window_v1` handles keyed by compositor window id.
@@ -81,6 +84,14 @@ impl RoadbedState {
                 cfg.pbp.physical_mm_override.as_deref(),
             ),
             tracks: TrackRegistry::new(cfg.tracks.enabled, &cfg.tracks.default_profile),
+            fx: FxEngine::new(
+                cfg.fx.enabled,
+                cfg.fx.rounding_power,
+                cfg.fx.ignore_alpha,
+                cfg.fx.shadow_ignore_window,
+                cfg.fx.border_angle_deg_per_sec,
+                cfg.fx.no_anim_namespaces.clone(),
+            ),
             drawer_surfaces: HashMap::new(),
             siding_handles: HashMap::new(),
             attention_surfaces: HashMap::new(),
@@ -110,6 +121,15 @@ impl RoadbedState {
         self.pbp.enabled = cfg.pbp.enabled;
         self.pbp.set_mode(TopologyMode::parse(&cfg.pbp.mode));
         self.tracks.enabled = cfg.tracks.enabled;
+        self.fx.enabled = cfg.fx.enabled;
+        self.fx.tree.enabled = cfg.fx.enabled;
+        self.fx.rounding_power = cfg.fx.rounding_power.clamp(1.0, 10.0);
+        self.fx.ignore_alpha = cfg.fx.ignore_alpha.clamp(0.0, 1.0);
+        self.fx.shadow_ignore_window = cfg.fx.shadow_ignore_window;
+        self.fx.border_angle_deg_per_sec = cfg.fx.border_angle_deg_per_sec.max(0.0);
+        self.fx
+            .tree
+            .set_no_anim_namespaces(cfg.fx.no_anim_namespaces.clone());
     }
 
     /// Converts a `RedactionMode` into Niri's `BlockOutFrom` rule representation.

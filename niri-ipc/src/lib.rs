@@ -168,6 +168,8 @@ pub enum Request {
         /// Target session profile name.
         profile: String,
     },
+    /// Query `roadbed-fx` motion tree and shader settings.
+    RoadbedFxStatus,
 }
 
 /// Reply from niri to client.
@@ -238,6 +240,8 @@ pub enum Response {
     RoadbedTracks(Vec<roadbed::RoadbedTrack>),
     /// Active session profile after update.
     RoadbedProfile(String),
+    /// `roadbed-fx` motion tree and shader status.
+    RoadbedFxStatus(roadbed::RoadbedFxStatus),
 }
 
 /// Overview information.

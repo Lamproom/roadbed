@@ -201,3 +201,25 @@ pub struct RoadbedTrack {
     /// Whether this track is currently active.
     pub active: bool,
 }
+
+/// Summary of `roadbed-fx` Hyprland-parity motion and shader configuration.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct RoadbedFxStatus {
+    /// Whether `roadbed-fx` is enabled.
+    pub enabled: bool,
+    /// Number of non-root nodes in the hierarchical animation tree.
+    pub animation_node_count: usize,
+    /// Superellipse corner exponent (`2.0` = circular, `4.0` = iOS-like squircle).
+    pub rounding_power: f64,
+    /// Blur composite alpha cutoff.
+    pub ignore_alpha: f64,
+    /// Whether shadows cut out the window interior.
+    pub shadow_ignore_window: bool,
+    /// Rotating gradient border speed in degrees per second.
+    pub border_angle_deg_per_sec: f64,
+    /// Layer namespaces with animations disabled.
+    pub no_anim_namespaces: Vec<String>,
+    /// Number of layer exit snapshots currently animating out.
+    pub active_exit_snapshots: usize,
+}

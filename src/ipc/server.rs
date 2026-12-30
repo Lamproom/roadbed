@@ -781,6 +781,27 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
                 .map_err(|_| String::from("error setting session profile"))??;
             Response::RoadbedProfile(res)
         }
+        Request::RoadbedFxStatus => {
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                let fx = &state.niri.roadbed.fx;
+                let _ = tx.send_blocking(niri_ipc::roadbed::RoadbedFxStatus {
+                    enabled: fx.enabled,
+                    animation_node_count: roadbed_fx::AnimNode::CHILD_COUNT,
+                    rounding_power: fx.rounding_power,
+                    ignore_alpha: fx.ignore_alpha,
+                    shadow_ignore_window: fx.shadow_ignore_window,
+                    border_angle_deg_per_sec: fx.border_angle_deg_per_sec,
+                    no_anim_namespaces: fx.tree.no_anim_namespaces(),
+                    active_exit_snapshots: fx.active_exit_snapshots().len(),
+                });
+            });
+            let st = rx
+                .recv()
+                .await
+                .map_err(|_| String::from("error reading roadbed-fx status"))?;
+            Response::RoadbedFxStatus(st)
+        }
     };
 
     Ok(response)
