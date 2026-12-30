@@ -15,6 +15,8 @@ use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::
 use smithay::reexports::wayland_protocols::wp::single_pixel_buffer;
 use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_popup::{self, XdgPopup};
+use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_positioner::XdgPositioner;
 use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
@@ -88,6 +90,7 @@ pub struct State {
 
     pub windows: Vec<Window>,
     pub layers: Vec<LayerSurface>,
+    pub popup_done_count: usize,
 }
 
 pub struct Window {
@@ -318,6 +321,7 @@ impl Client {
             hotkey_events_looked_at: 0,
             windows: Vec::new(),
             layers: Vec::new(),
+            popup_done_count: 0,
         };
 
         Self {
@@ -550,6 +554,18 @@ impl State {
         let vk = mgr.create_virtual_keyboard(seat, &self.qh, ());
         self.virtual_keyboard = Some(vk.clone());
         vk
+    }
+
+    pub fn create_popup(&mut self, parent: &XdgSurface) -> (WlSurface, XdgSurface, XdgPopup) {
+        let surface = self.create_surface();
+        let xdg_wm_base = self.xdg_wm_base.as_ref().unwrap();
+        let positioner = xdg_wm_base.create_positioner(&self.qh, ());
+        positioner.set_size(100, 100);
+        positioner.set_anchor_rect(0, 0, 10, 10);
+        let xdg_surface = xdg_wm_base.get_xdg_surface(&surface, &self.qh, ());
+        let popup = xdg_surface.get_popup(Some(parent), &positioner, &self.qh, ());
+        positioner.destroy();
+        (surface, xdg_surface, popup)
     }
 }
 
@@ -1016,13 +1032,14 @@ impl Dispatch<XdgSurface, ()> for State {
     ) {
         match event {
             xdg_surface::Event::Configure { serial } => {
-                let window = state
+                if let Some(window) = state
                     .windows
                     .iter_mut()
                     .find(|w| w.xdg_surface == *xdg_surface)
-                    .unwrap();
-                let configure = window.pending_configure.clone();
-                window.configures_received.push((serial, configure));
+                {
+                    let configure = window.pending_configure.clone();
+                    window.configures_received.push((serial, configure));
+                }
             }
             _ => unreachable!(),
         }
@@ -1226,6 +1243,22 @@ wayland_client::delegate_noop!(State: ZwpInputMethodManagerV2);
 wayland_client::delegate_noop!(State: ignore ZwpInputMethodV2);
 wayland_client::delegate_noop!(State: ZwpVirtualKeyboardManagerV1);
 wayland_client::delegate_noop!(State: ZwpVirtualKeyboardV1);
+wayland_client::delegate_noop!(State: XdgPositioner);
+
+impl Dispatch<XdgPopup, ()> for State {
+    fn event(
+        state: &mut Self,
+        _proxy: &XdgPopup,
+        event: <XdgPopup as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        if matches!(event, xdg_popup::Event::PopupDone) {
+            state.popup_done_count += 1;
+        }
+    }
+}
 
 impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for State {
     fn event(
