@@ -1227,7 +1227,7 @@ fn trusted_attention_releases_ime_forwarded_held_keys_on_entry() {
         .niri()
         .roadbed
         .ime_forwarded_keys
-        .contains(&Keycode::new(36)));
+        .contains_key(&Keycode::new(36)));
     f.client(id_b)
         .state
         .input_method_grab
@@ -1235,9 +1235,36 @@ fn trusted_attention_releases_ime_forwarded_held_keys_on_entry() {
         .unwrap()
         .release();
     f.roundtrip(id_b);
+    f.roundtrip(id_a);
+    let _ = f
+        .client(id_a)
+        .state
+        .recent_keyboard_events(&surface_a)
+        .count();
     vk.key(4, 28, wl_keyboard::KeyState::Released as u32);
     f.roundtrip(id_b);
+    f.roundtrip(id_a);
     assert!(f.niri().roadbed.ime_forwarded_keys.is_empty());
+    assert!(f
+        .niri()
+        .seat
+        .get_keyboard()
+        .unwrap()
+        .pressed_keys()
+        .is_empty());
+    assert!(
+        f.client(id_a)
+            .state
+            .recent_keyboard_events(&surface_a)
+            .any(|e| matches!(
+                e,
+                KeyboardEvent::Key {
+                    key: 28,
+                    state: wl_keyboard::KeyState::Released
+                }
+            )),
+        "focused surface must receive post-grab IME key release"
+    );
 }
 
 #[test]
@@ -1624,4 +1651,292 @@ fn oled_blanking_marks_output_blanked() {
     assert!(f.niri().roadbed.oled.is_blanked(&name));
     f.niri().roadbed.oled.record_dwell(&name, 180);
     assert_ne!(f.niri().roadbed.oled.current_shift(), (0, 0));
+}
+
+#[test]
+fn trusted_attention_other_virtual_keyboard_cannot_poison_key_during_ime_hold() {
+    use std::os::fd::AsFd as _;
+
+    for drop_grab in [false, true] {
+        let mut f = Fixture::new();
+        f.add_output(1, (1920, 1080));
+        let id_a = f.add_client();
+        let surface_a = map_window(&mut f, id_a, Some("trust-ui"));
+        let trust_wl = f
+            .niri()
+            .layout
+            .windows()
+            .next()
+            .unwrap()
+            .1
+            .toplevel()
+            .wl_surface()
+            .clone();
+
+        let id_b = f.add_client();
+        let _grab = f.client(id_b).state.grab_input_method_keyboard();
+        let devnull = std::fs::File::open("/dev/null").unwrap();
+        let vk_b = f.client(id_b).state.virtual_keyboard();
+        vk_b.keymap(
+            wl_keyboard::KeymapFormat::NoKeymap as u32,
+            devnull.as_fd(),
+            0,
+        );
+        f.roundtrip(id_b);
+        vk_b.key(1, 28, wl_keyboard::KeyState::Pressed as u32);
+        f.roundtrip(id_b);
+        if drop_grab {
+            f.client(id_b)
+                .state
+                .input_method_grab
+                .take()
+                .unwrap()
+                .release();
+            f.roundtrip(id_b);
+        }
+
+        // Unrelated virtual keyboard taps the same evdev key (28 / Enter) and exits.
+        let id_c = f.add_client();
+        let vk_c = f.client(id_c).state.virtual_keyboard();
+        vk_c.keymap(
+            wl_keyboard::KeymapFormat::NoKeymap as u32,
+            devnull.as_fd(),
+            0,
+        );
+        f.roundtrip(id_c);
+        vk_c.key(2, 28, wl_keyboard::KeyState::Pressed as u32);
+        vk_c.key(3, 28, wl_keyboard::KeyState::Released as u32);
+        f.roundtrip(id_c);
+        assert!(
+            f.niri()
+                .seat
+                .get_keyboard()
+                .unwrap()
+                .pressed_keys()
+                .is_empty(),
+            "drop_grab={drop_grab}: unrelated virtual keyboard left key stuck after tap"
+        );
+        vk_c.destroy();
+        f.roundtrip(id_c);
+        assert!(
+            f.niri()
+                .seat
+                .get_keyboard()
+                .unwrap()
+                .pressed_keys()
+                .is_empty(),
+            "drop_grab={drop_grab}: unrelated virtual keyboard left key stuck after destroy"
+        );
+
+        vk_b.key(4, 28, wl_keyboard::KeyState::Released as u32);
+        f.roundtrip(id_b);
+
+        let exe = std::env::current_exe().unwrap();
+        let exe_id = ExeIdentity::from_path(&exe).unwrap();
+        f.niri()
+            .roadbed
+            .trust
+            .set_allow_bins(vec![exe.display().to_string()]);
+        f.niri()
+            .roadbed
+            .trust
+            .set_require_root_owned_for_tests(false);
+        let session = f
+            .niri()
+            .roadbed
+            .trust
+            .begin_session(201, Some(&exe_id), "sudo".into())
+            .unwrap();
+        f.niri()
+            .roadbed
+            .attention_wl_surfaces
+            .insert(session.surface_id, trust_wl);
+        f.niri().roadbed.skip_missing_trust_handle = true;
+        f.niri_state().enter_roadbed_trust_grab();
+        f.roundtrip(id_a);
+        let _ = f
+            .client(id_a)
+            .state
+            .recent_keyboard_events(&surface_a)
+            .count();
+
+        // Physical 'a' (38) and Enter (36) must both arrive cleanly inside Trust.
+        for code in [38u32, 36u32] {
+            for (t, st) in [(100u64, KeyState::Pressed), (200u64, KeyState::Released)] {
+                f.niri_state()
+                    .process_input_event(InputEvent::<TestInputBackend>::Keyboard {
+                        event: TestKeyboardKeyEvent {
+                            time: InputTime::from_micros(t + u64::from(code)),
+                            code: Keycode::new(code),
+                            state: st,
+                            count: 1,
+                        },
+                    });
+            }
+        }
+        f.roundtrip(id_a);
+        let events: Vec<_> = f
+            .client(id_a)
+            .state
+            .recent_keyboard_events(&surface_a)
+            .collect();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                KeyboardEvent::Key {
+                    key: 28,
+                    state: wl_keyboard::KeyState::Pressed
+                }
+            )),
+            "drop_grab={drop_grab}: physical Enter press was absorbed in Trust: {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                KeyboardEvent::Key {
+                    key: 28,
+                    state: wl_keyboard::KeyState::Released
+                }
+            )),
+            "drop_grab={drop_grab}: physical Enter release missing in Trust: {events:?}"
+        );
+    }
+}
+
+#[test]
+fn trusted_attention_altgr_survives_virtual_layout_switch() {
+    use std::os::fd::AsFd as _;
+
+    for manual_switch_before_virtual in [false, true] {
+        let cfg = Config::parse(
+            Path::new("test.kdl"),
+            r#"
+input {
+    keyboard {
+        xkb {
+            layout "us,de"
+        }
+    }
+}
+"#,
+        )
+        .config
+        .unwrap();
+        let mut f = Fixture::with_config(cfg);
+        f.add_output(1, (1920, 1080));
+        let id_a = f.add_client();
+        let _surface_a = map_window(&mut f, id_a, Some("trust-ui"));
+        let trust_wl = f
+            .niri()
+            .layout
+            .windows()
+            .next()
+            .unwrap()
+            .1
+            .toplevel()
+            .wl_surface()
+            .clone();
+
+        let id_b = f.add_client();
+        let vk = f.client(id_b).state.virtual_keyboard();
+        let devnull = std::fs::File::open("/dev/null").unwrap();
+        vk.keymap(
+            wl_keyboard::KeymapFormat::NoKeymap as u32,
+            devnull.as_fd(),
+            0,
+        );
+        f.roundtrip(id_b);
+
+        // Start in layout 1 (de) and press physical AltGr (keycode 108).
+        let state = f.niri_state();
+        state
+            .niri
+            .seat
+            .get_keyboard()
+            .unwrap()
+            .with_xkb_state(state, |mut ctx| {
+                ctx.set_layout(smithay::input::keyboard::Layout(1));
+            });
+        state.process_input_event(InputEvent::<TestInputBackend>::Keyboard {
+            event: TestKeyboardKeyEvent {
+                time: InputTime::from_micros(10),
+                code: Keycode::new(108),
+                state: KeyState::Pressed,
+                count: 1,
+            },
+        });
+        if manual_switch_before_virtual {
+            let state = f.niri_state();
+            state
+                .niri
+                .seat
+                .get_keyboard()
+                .unwrap()
+                .with_xkb_state(state, |mut ctx| {
+                    ctx.set_layout(smithay::input::keyboard::Layout(0));
+                });
+        }
+
+        // Virtual keyboard clears depressed mods and sets layout group to 0.
+        vk.modifiers(0, 0, 0, 0);
+        f.roundtrip(id_b);
+
+        let exe = std::env::current_exe().unwrap();
+        let exe_id = ExeIdentity::from_path(&exe).unwrap();
+        f.niri()
+            .roadbed
+            .trust
+            .set_allow_bins(vec![exe.display().to_string()]);
+        f.niri()
+            .roadbed
+            .trust
+            .set_require_root_owned_for_tests(false);
+        let session = f
+            .niri()
+            .roadbed
+            .trust
+            .begin_session(202, Some(&exe_id), "sudo".into())
+            .unwrap();
+        f.niri()
+            .roadbed
+            .attention_wl_surfaces
+            .insert(session.surface_id, trust_wl);
+        f.niri().roadbed.skip_missing_trust_handle = true;
+        f.niri_state().enter_roadbed_trust_grab();
+
+        let state = f.niri_state();
+        let kb = state.niri.seat.get_keyboard().unwrap();
+        let during = kb.modifier_state().serialized;
+        let during_group =
+            kb.with_xkb_state(state, |ctx| ctx.xkb().lock().unwrap().active_layout().0);
+        assert_eq!(
+            during.depressed, 128,
+            "manual_switch={manual_switch_before_virtual}: AltGr must replay as Mod5 (128)"
+        );
+        if !manual_switch_before_virtual {
+            assert_eq!(
+                during_group, 1,
+                "virtual layout switch must revert to group 1"
+            );
+        }
+
+        state.process_input_event(InputEvent::<TestInputBackend>::Keyboard {
+            event: TestKeyboardKeyEvent {
+                time: InputTime::from_micros(20),
+                code: Keycode::new(108),
+                state: KeyState::Released,
+                count: 1,
+            },
+        });
+        let kb = f.niri().seat.get_keyboard().unwrap();
+        let after = kb.modifier_state().serialized;
+        assert!(
+            kb.pressed_keys().is_empty(),
+            "manual_switch={manual_switch_before_virtual}: pressed_keys must be empty after release"
+        );
+        assert_eq!(
+            after.depressed, 0,
+            "manual_switch={manual_switch_before_virtual}: depressed mods must clear on release"
+        );
+    }
 }
