@@ -54,11 +54,8 @@ impl VirtualKeyboardHandler for State {
                 if is_release
                     && !is_ime
                     && !self.niri.roadbed.trust.is_active()
-                    && self
-                        .niri
-                        .roadbed
-                        .ime_forwarded_keys
-                        .contains(&event.key_code())
+                    && self.niri.roadbed.ime_forwarded_keys.get(&event.key_code())
+                        == Some(&device.source())
                 {
                     // IME dropped its grab while holding this key; release it cleanly instead of
                     // letting input_intercept absorb it.
@@ -73,6 +70,15 @@ impl VirtualKeyboardHandler for State {
                     // the grab.
                     self.forward_input_method_key(&event);
                 } else {
+                    if !is_release
+                        && self.niri.roadbed.ime_forwarded_keys.get(&event.key_code())
+                            == Some(&device.source())
+                    {
+                        self.niri
+                            .roadbed
+                            .ime_forwarded_keys
+                            .remove(&event.key_code());
+                    }
                     self.process_input_event(InputEvent::<VirtualKeyboardBackend>::Keyboard {
                         event,
                     });
@@ -211,13 +217,17 @@ impl State {
                 self.niri
                     .roadbed
                     .ime_forwarded_keys
-                    .insert(event.key_code());
+                    .insert(event.key_code(), event.device().source());
             }
             smithay::backend::input::KeyState::Released => {
-                self.niri
-                    .roadbed
-                    .ime_forwarded_keys
-                    .remove(&event.key_code());
+                if self.niri.roadbed.ime_forwarded_keys.get(&event.key_code())
+                    == Some(&event.device().source())
+                {
+                    self.niri
+                        .roadbed
+                        .ime_forwarded_keys
+                        .remove(&event.key_code());
+                }
             }
         }
         let serial = SERIAL_COUNTER.next_serial();

@@ -157,8 +157,13 @@ pub struct RoadbedState {
         std::collections::HashSet<smithay::input::keyboard::KeyboardSource>,
     /// Per-bit/per-group XKB changes introduced by virtual keyboards sharing the seat keymap.
     pub virtual_mods: VirtualModifierOverrides,
-    /// Keycodes currently held via `forward_input_method_key`, released on Trust entry.
-    pub ime_forwarded_keys: std::collections::HashSet<smithay::backend::input::Keycode>,
+    /// Keycodes currently held via `forward_input_method_key`, keyed by source, released on Trust entry.
+    pub ime_forwarded_keys: std::collections::HashMap<
+        smithay::backend::input::Keycode,
+        smithay::input::keyboard::KeyboardSource,
+    >,
+    /// Active layout group recorded when each physical key was pressed, for Trust replay.
+    pub physical_key_groups: HashMap<smithay::backend::input::Keycode, u32>,
     /// Allows in-process unit tests that bypass `zlr_attention_surface_v1` to keep
     /// synthetic sessions alive across the 16 ms prune timer.
     #[cfg(test)]
@@ -222,7 +227,8 @@ impl RoadbedState {
             trust_output: None,
             virtual_keyboard_sources: std::collections::HashSet::new(),
             virtual_mods: VirtualModifierOverrides::default(),
-            ime_forwarded_keys: std::collections::HashSet::new(),
+            ime_forwarded_keys: std::collections::HashMap::new(),
+            physical_key_groups: HashMap::new(),
             #[cfg(test)]
             skip_missing_trust_handle: false,
         }

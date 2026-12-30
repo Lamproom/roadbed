@@ -546,7 +546,12 @@ impl State {
         // events for modifier keys. This lets us do things like bind Control_L to an
         // action without confusing applications about its state.
         let keyboard = self.niri.seat.get_keyboard().unwrap();
-        let Some((result, mods_changed)) = keyboard.input_intercept(
+        let pre_group = if source == KeyboardSource::MAIN && pressed {
+            Some(keyboard.with_xkb_state(self, |ctx| ctx.xkb().lock().unwrap().active_layout().0))
+        } else {
+            None
+        };
+        let Some((result, mut mods_changed)) = keyboard.input_intercept(
             source,
             self,
             event.key_code(),
@@ -829,8 +834,39 @@ impl State {
             return;
         };
 
+        if source == KeyboardSource::MAIN {
+            if let Some(group) = pre_group {
+                self.niri
+                    .roadbed
+                    .physical_key_groups
+                    .entry(event.key_code())
+                    .or_insert(group);
+            } else if !pressed {
+                self.niri
+                    .roadbed
+                    .physical_key_groups
+                    .remove(&event.key_code());
+            }
+        }
+
         if source == KeyboardSource::MAIN && mods_changed {
             self.prune_roadbed_virtual_mods();
+        }
+
+        if source == KeyboardSource::MAIN
+            && !pressed
+            && self.niri.roadbed.trust.is_active()
+            && keyboard.pressed_keys().is_empty()
+        {
+            let cur = keyboard.modifier_state().serialized;
+            if cur.depressed != 0 {
+                let cur_group = keyboard
+                    .with_xkb_state(self, |ctx| ctx.xkb().lock().unwrap().active_layout().0);
+                keyboard.with_xkb_state(self, |mut ctx| {
+                    ctx.set_modifier_mask(0, cur.latched, cur.locked, cur_group);
+                });
+                mods_changed = true;
+            }
         }
 
         if result.should_forward() {

@@ -1659,6 +1659,7 @@ impl State {
         self.niri.virtual_keyboard_keymap = None;
         self.niri.configured_keymap = None;
         self.niri.roadbed.virtual_mods = Default::default();
+        self.niri.roadbed.physical_key_groups.clear();
         self.restore_keyboard_state(restore);
 
         Ok(())
@@ -1683,6 +1684,7 @@ impl State {
         self.niri.virtual_keyboard_keymap = None;
         self.niri.configured_keymap = None;
         self.niri.roadbed.virtual_mods = Default::default();
+        self.niri.roadbed.physical_key_groups.clear();
         self.restore_keyboard_state(restore);
     }
 
@@ -2474,13 +2476,23 @@ impl State {
             keyboard.release_source(self, source);
         }
         let pressed = keyboard.pressed_keys();
+        self.niri
+            .roadbed
+            .physical_key_groups
+            .retain(|k, _| pressed.contains(k));
         // Drop stale bind suppression entries for keys that were only held by virtual keyboards.
         self.niri.suppressed_keys.retain(|k| pressed.contains(k));
         self.niri
             .pending_release_binds
             .retain(|k, _| pressed.contains(k));
         // Release IME-forwarded keys that bypassed key_sources and are not physically held.
-        let ime_keys: Vec<_> = self.niri.roadbed.ime_forwarded_keys.drain().collect();
+        let ime_keys: Vec<_> = self
+            .niri
+            .roadbed
+            .ime_forwarded_keys
+            .drain()
+            .map(|(k, _)| k)
+            .collect();
         for keycode in ime_keys {
             if !pressed.contains(&keycode) {
                 keyboard.input_forward_bypassing_grab(
@@ -2498,23 +2510,6 @@ impl State {
             let cur = keyboard.modifier_state().serialized;
             let cur_group =
                 keyboard.with_xkb_state(self, |ctx| ctx.xkb().lock().unwrap().active_layout().0);
-
-            let new_depressed = if overrides.depressed_dirty {
-                keyboard.with_xkb_state(self, |ctx| {
-                    let xkb = ctx.xkb().lock().unwrap();
-                    // SAFETY: `probe` is dropped before `xkb` is unlocked, so the
-                    // keymap ref-count does not outlive `Xkb`.
-                    let keymap = unsafe { xkb.keymap() };
-                    let mut probe = smithay::input::keyboard::xkb::State::new(keymap);
-                    probe.update_mask(0, 0, cur.locked, 0, 0, cur_group);
-                    for &key in &pressed {
-                        probe.update_key(key, smithay::input::keyboard::xkb::KeyDirection::Down);
-                    }
-                    probe.serialize_mods(smithay::input::keyboard::xkb::STATE_MODS_DEPRESSED)
-                })
-            } else {
-                cur.depressed
-            };
 
             let apply_bits = |cur_mask: u32, map: &HashMap<u32, (bool, bool)>| -> u32 {
                 let mut out = cur_mask;
@@ -2535,6 +2530,39 @@ impl State {
             let new_group = match overrides.group {
                 Some((orig, virt)) if cur_group == virt => orig,
                 _ => cur_group,
+            };
+
+            let new_depressed = if overrides.depressed_dirty {
+                let pressed_with_groups: Vec<_> = pressed
+                    .iter()
+                    .map(|&key| {
+                        let key_group = self
+                            .niri
+                            .roadbed
+                            .physical_key_groups
+                            .get(&key)
+                            .copied()
+                            .unwrap_or(new_group);
+                        (key, key_group)
+                    })
+                    .collect();
+                keyboard.with_xkb_state(self, |ctx| {
+                    let xkb = ctx.xkb().lock().unwrap();
+                    // SAFETY: `probe` is dropped before `xkb` is unlocked, so the
+                    // keymap ref-count does not outlive `Xkb`.
+                    let keymap = unsafe { xkb.keymap() };
+                    let mut probe = smithay::input::keyboard::xkb::State::new(keymap);
+                    let mut dep = 0u32;
+                    for &(key, key_group) in &pressed_with_groups {
+                        probe.update_mask(dep, 0, new_locked, 0, 0, key_group);
+                        probe.update_key(key, smithay::input::keyboard::xkb::KeyDirection::Down);
+                        dep = probe
+                            .serialize_mods(smithay::input::keyboard::xkb::STATE_MODS_DEPRESSED);
+                    }
+                    dep
+                })
+            } else {
+                cur.depressed
             };
 
             if (new_depressed, new_latched, new_locked, new_group)
