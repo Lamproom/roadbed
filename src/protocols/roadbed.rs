@@ -452,12 +452,20 @@ impl Dispatch<ZlrAttentionSurfaceV1, AttentionSurfaceData> for State {
     ) {
         match request {
             zlr_attention_surface_v1::Request::BeginGrab => {
-                let exe_path = client
+                let exe_identity = client
                     .get_data::<ClientState>()
-                    .and_then(|c| c.peer_exe_path.as_deref());
+                    .and_then(|c| c.peer_exe_identity.as_ref())
+                    .map(|id| roadbed_trust::ExeIdentity {
+                        path: id.path.clone(),
+                        dev: id.dev,
+                        ino: id.ino,
+                        uid: id.uid,
+                        mode: id.mode,
+                        is_file: id.is_file,
+                    });
                 match state.niri.roadbed.trust.begin_session(
                     data.surface_id,
-                    exe_path,
+                    exe_identity.as_ref(),
                     data.reason.clone(),
                 ) {
                     Ok(session) => {
@@ -466,10 +474,8 @@ impl Dispatch<ZlrAttentionSurfaceV1, AttentionSurfaceData> for State {
                             .roadbed
                             .attention_wl_surfaces
                             .insert(data.surface_id, data.surface.clone());
-                        state.niri.roadbed_sync_privacy_all();
-                        state.update_keyboard_focus();
+                        state.enter_roadbed_trust_grab();
                         resource.granted(session.nonce);
-                        state.niri.queue_redraw_all();
                     }
                     Err(TrustError::Disabled) => {
                         resource.denied(
@@ -498,6 +504,7 @@ impl Dispatch<ZlrAttentionSurfaceV1, AttentionSurfaceData> for State {
                     state.niri.roadbed.clear_trust_badge();
                     state.niri.roadbed_sync_privacy_all();
                     state.update_keyboard_focus();
+                    state.update_pointer_contents();
                     state.niri.queue_redraw_all();
                 }
             }
@@ -517,6 +524,7 @@ impl Dispatch<ZlrAttentionSurfaceV1, AttentionSurfaceData> for State {
                     state.niri.roadbed.clear_trust_badge();
                     state.niri.roadbed_sync_privacy_all();
                     state.update_keyboard_focus();
+                    state.update_pointer_contents();
                     state.niri.queue_redraw_all();
                 }
             }

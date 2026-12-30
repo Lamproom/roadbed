@@ -39,13 +39,12 @@ impl VirtualKeyboardHandler for State {
                 let device = event.device();
                 let is_ime = self.is_input_method_virtual_keyboard(&device);
                 let is_release = event.state() == smithay::backend::input::KeyState::Released;
-                if !is_ime
-                    && !is_release
-                    && self.niri.roadbed_check_synthetic_input("virtual-keyboard")
-                {
+                if !is_release && self.niri.roadbed_check_synthetic_input("virtual-keyboard") {
                     return;
                 }
-                self.activate_virtual_keyboard_keymap(&device);
+                if !self.niri.roadbed.trust.is_active() {
+                    self.activate_virtual_keyboard_keymap(&device);
+                }
                 if is_ime {
                     // Do not forward passed-through events from a grab back to
                     // the grab.
@@ -63,16 +62,24 @@ impl VirtualKeyboardHandler for State {
                 mods_locked,
                 group,
             }) => {
-                let is_ime = self.is_input_method_virtual_keyboard(&device);
-                if !is_ime
-                    && mods_depressed != 0
+                let keyboard = self.niri.seat.get_keyboard().unwrap();
+                let current_group = keyboard.with_xkb_state(self, |context| {
+                    context.xkb().lock().unwrap().active_layout().0
+                });
+                let is_clear = mods_depressed == 0
+                    && mods_latched == 0
+                    && mods_locked == 0
+                    && group == current_group;
+                if !is_clear
                     && self
                         .niri
                         .roadbed_check_synthetic_input("virtual-keyboard-mods")
                 {
                     return;
                 }
-                self.activate_virtual_keyboard_keymap(&device);
+                if !self.niri.roadbed.trust.is_active() {
+                    self.activate_virtual_keyboard_keymap(&device);
+                }
 
                 let keyboard = self.niri.seat.get_keyboard().unwrap();
                 keyboard.with_xkb_state(self, |mut context| {

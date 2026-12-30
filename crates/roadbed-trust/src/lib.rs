@@ -34,21 +34,60 @@ fn normalize_allowed_bin(entry: &str) -> PathBuf {
     fs::canonicalize(&raw).unwrap_or(raw)
 }
 
-/// Verifies `exe_path` is an absolute path to a non-deleted, regular file
-/// owned by root and not group- or world-writable.
-fn verify_trusted_exe(exe_path: &Path, require_root_owned: bool) -> Result<PathBuf, TrustError> {
-    let raw_s = exe_path.to_string_lossy();
-    if !exe_path.is_absolute() || raw_s.ends_with(" (deleted)") {
+/// Kernel-resolved executable identity obtained by stat-ing `/proc/<pid>/exe`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExeIdentity {
+    pub path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+    pub uid: u32,
+    pub mode: u32,
+    pub is_file: bool,
+}
+
+impl ExeIdentity {
+    /// Captures identity metadata for a path on the current mount namespace.
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Self {
+            path: path.to_path_buf(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            uid: meta.uid(),
+            mode: meta.mode(),
+            is_file: meta.is_file(),
+        })
+    }
+}
+
+/// Verifies `peer` refers to a non-deleted, regular file whose `(dev, ino)`
+/// matches an allowlisted host executable (preventing mount-namespace bind spoofs).
+fn verify_trusted_exe(
+    peer: &ExeIdentity,
+    allow_bins: &HashSet<PathBuf>,
+    require_root_owned: bool,
+) -> Result<PathBuf, TrustError> {
+    let raw_s = peer.path.to_string_lossy();
+    if !peer.path.is_absolute() || raw_s.ends_with(" (deleted)") || !peer.is_file {
         return Err(TrustError::UnauthorizedClient(raw_s.into_owned()));
     }
-    let canon = fs::canonicalize(exe_path)
+    if require_root_owned && (peer.uid != 0 || (peer.mode & 0o022) != 0) {
+        return Err(TrustError::UnauthorizedClient(raw_s.into_owned()));
+    }
+    let canon = fs::canonicalize(&peer.path)
         .map_err(|_| TrustError::UnauthorizedClient(raw_s.into_owned()))?;
-    let meta = fs::metadata(&canon)
-        .map_err(|_| TrustError::UnauthorizedClient(canon.display().to_string()))?;
-    if !meta.is_file() {
+    if !allow_bins.contains(&canon) {
         return Err(TrustError::UnauthorizedClient(canon.display().to_string()));
     }
-    if require_root_owned && (meta.uid() != 0 || (meta.mode() & 0o022) != 0) {
+    let host_meta = fs::metadata(&canon)
+        .map_err(|_| TrustError::UnauthorizedClient(canon.display().to_string()))?;
+    if !host_meta.is_file() {
+        return Err(TrustError::UnauthorizedClient(canon.display().to_string()));
+    }
+    if require_root_owned && (host_meta.uid() != 0 || (host_meta.mode() & 0o022) != 0) {
+        return Err(TrustError::UnauthorizedClient(canon.display().to_string()));
+    }
+    if peer.dev != host_meta.dev() || peer.ino != host_meta.ino() {
         return Err(TrustError::UnauthorizedClient(canon.display().to_string()));
     }
     Ok(canon)
@@ -149,23 +188,21 @@ impl TrustEngine {
     }
 
     /// Starts an exclusive Trusted Attention grab after verifying full canonical
-    /// executable path, regular-file status, root ownership, and allowlist membership.
+    /// executable path, regular-file status, root ownership, `(dev, ino)` match
+    /// against the host filesystem, and allowlist membership.
     pub fn begin_session(
         &mut self,
         surface_id: u64,
-        client_exe_path: Option<&Path>,
+        client_exe: Option<&ExeIdentity>,
         reason: String,
     ) -> Result<TrustSession, TrustError> {
         if !self.enabled {
             return Err(TrustError::Disabled);
         }
-        let Some(exe) = client_exe_path else {
+        let Some(exe) = client_exe else {
             return Err(TrustError::UnauthorizedClient(String::from("<unknown>")));
         };
-        let canon = verify_trusted_exe(exe, self.require_root_owned)?;
-        if !self.allow_bins.contains(&canon) {
-            return Err(TrustError::UnauthorizedClient(canon.display().to_string()));
-        }
+        let canon = verify_trusted_exe(exe, &self.allow_bins, self.require_root_owned)?;
         if let Some(existing) = &self.active {
             if existing.surface_id != surface_id {
                 return Err(TrustError::AlreadyActive(existing.client_bin.clone()));
@@ -224,6 +261,7 @@ mod tests {
     fn trust_rejects_unlisted_temp_spoof_and_non_root_binary() {
         let spoof = std::env::temp_dir().join(format!("broker-dialog-{}", std::process::id()));
         fs::write(&spoof, b"fake").unwrap();
+        let spoof_id = ExeIdentity::from_path(&spoof).unwrap();
         let mut engine = TrustEngine::new(
             true,
             true,
@@ -233,7 +271,7 @@ mod tests {
         );
         // Even if the path is listed, a user-owned binary is rejected when require_root_owned=true.
         assert!(matches!(
-            engine.begin_session(1, Some(&spoof), "spoof".into()),
+            engine.begin_session(1, Some(&spoof_id), "spoof".into()),
             Err(TrustError::UnauthorizedClient(_))
         ));
 
@@ -247,10 +285,42 @@ mod tests {
         );
         bare_only.set_require_root_owned_for_tests(false);
         assert!(matches!(
-            bare_only.begin_session(2, Some(&spoof), "spoof".into()),
+            bare_only.begin_session(2, Some(&spoof_id), "spoof".into()),
             Err(TrustError::UnauthorizedClient(_))
         ));
 
         let _ = fs::remove_file(&spoof);
+    }
+
+    #[test]
+    fn trust_rejects_mount_namespace_inode_spoof() {
+        let target = std::env::temp_dir().join(format!("trust-host-{}", std::process::id()));
+        fs::write(&target, b"real").unwrap();
+        let real_id = ExeIdentity::from_path(&target).unwrap();
+        let mut engine = TrustEngine::new(
+            true,
+            true,
+            true,
+            vec![target.display().to_string()],
+            String::from("#2e3440cc"),
+        );
+        engine.set_require_root_owned_for_tests(true);
+
+        // Simulate unshare -rm bind-mount over an allowlisted path: path and root mode match,
+        // but (dev, ino) differs from the host file.
+        let spoofed = ExeIdentity {
+            path: target.clone(),
+            dev: real_id.dev,
+            ino: real_id.ino.wrapping_add(1),
+            uid: 0,
+            mode: 0o100755,
+            is_file: true,
+        };
+        assert!(matches!(
+            engine.begin_session(3, Some(&spoofed), "bind-spoof".into()),
+            Err(TrustError::UnauthorizedClient(_))
+        ));
+
+        let _ = fs::remove_file(&target);
     }
 }

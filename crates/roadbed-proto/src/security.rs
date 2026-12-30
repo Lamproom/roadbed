@@ -31,6 +31,17 @@ pub fn shell_socket_name_for_display(display: Option<&str>) -> String {
 /// Environment variable naming the privileged shell socket.
 pub const SHELL_SOCKET_ENV: &str = "ROADBED_SHELL_SOCKET";
 
+/// Kernel-resolved executable identity obtained by stat-ing `/proc/<pid>/exe`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerExeIdentity {
+    pub path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+    pub uid: u32,
+    pub mode: u32,
+    pub is_file: bool,
+}
+
 /// Kernel-verified Unix domain peer credentials from `SO_PEERCRED`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerCredentials {
@@ -39,6 +50,7 @@ pub struct PeerCredentials {
     pub gid: u32,
     pub exe_path: Option<PathBuf>,
     pub exe_name: Option<String>,
+    pub exe_identity: Option<PeerExeIdentity>,
 }
 
 impl PeerCredentials {
@@ -69,10 +81,23 @@ impl PeerCredentials {
             ));
         }
 
-        let exe_path = if ucred.pid > 0 {
-            fs::read_link(format!("/proc/{}/exe", ucred.pid)).ok()
+        let (exe_path, exe_identity) = if ucred.pid > 0 {
+            let proc_exe = format!("/proc/{}/exe", ucred.pid);
+            let exe_path = fs::read_link(&proc_exe).ok();
+            let exe_identity = exe_path.as_ref().and_then(|path| {
+                let meta = fs::metadata(&proc_exe).ok()?;
+                Some(PeerExeIdentity {
+                    path: path.clone(),
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                    uid: meta.uid(),
+                    mode: meta.mode(),
+                    is_file: meta.is_file(),
+                })
+            });
+            (exe_path, exe_identity)
         } else {
-            None
+            (None, None)
         };
         let exe_name = exe_path
             .as_deref()
@@ -85,6 +110,7 @@ impl PeerCredentials {
             gid: ucred.gid,
             exe_path,
             exe_name,
+            exe_identity,
         })
     }
 
@@ -160,7 +186,6 @@ pub fn current_euid() -> u32 {
 #[derive(Debug)]
 pub struct PrivilegedSocketGuard {
     path: PathBuf,
-    lock_path: PathBuf,
     _lock_file: File,
     dev: u64,
     ino: u64,
@@ -179,7 +204,6 @@ impl Drop for PrivilegedSocketGuard {
                 let _ = fs::remove_file(&self.path);
             }
         }
-        let _ = fs::remove_file(&self.lock_path);
     }
 }
 
@@ -240,7 +264,6 @@ pub fn bind_privileged_socket(path: &Path) -> io::Result<(UnixListener, Privileg
     let meta = fs::symlink_metadata(path)?;
     let guard = PrivilegedSocketGuard {
         path: path.to_path_buf(),
-        lock_path,
         _lock_file: lock_file,
         dev: meta.dev(),
         ino: meta.ino(),

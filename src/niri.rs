@@ -44,8 +44,8 @@ use smithay::desktop::utils::{
     OutputPresentationFeedback,
 };
 use smithay::desktop::{
-    find_popup_root_surface, layer_map_for_output, LayerMap, LayerSurface, PopupGrab, PopupManager,
-    PopupUngrabStrategy, Space, Window, WindowSurfaceType,
+    find_popup_root_surface, layer_map_for_output, LayerMap, LayerSurface, PopupGrab, PopupKind,
+    PopupManager, PopupUngrabStrategy, Space, Window, WindowSurfaceType,
 };
 use smithay::input::keyboard::repeat::KeyRepeat;
 use smithay::input::keyboard::{KeymapFile, Layout as KeyboardLayout, LedState, XkbConfig};
@@ -114,7 +114,7 @@ use smithay::wayland::shm::ShmState;
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::socket::ListeningSocketSource;
 use smithay::wayland::tablet_manager::TabletManagerState;
-use smithay::wayland::text_input::TextInputManagerState;
+use smithay::wayland::text_input::{TextInputManagerState, TextInputSeat};
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState;
 use smithay::wayland::virtual_pointer::VirtualPointerManagerState;
@@ -1615,8 +1615,27 @@ impl State {
                 }
             }
 
+            if (matches!(focus, KeyboardFocus::TrustedAttention { .. })
+                || matches!(
+                    self.niri.keyboard_focus,
+                    KeyboardFocus::TrustedAttention { .. }
+                ))
+                && self.niri.keyboard_focus.surface() == focus.surface()
+            {
+                keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
+            }
+
             self.niri.keyboard_focus.clone_from(&focus);
             keyboard.set_focus(self, focus.into_surface(), SERIAL_COUNTER.next_serial());
+
+            if matches!(
+                self.niri.keyboard_focus,
+                KeyboardFocus::TrustedAttention { .. }
+            ) {
+                let text_input = self.niri.seat.text_input();
+                text_input.leave();
+                text_input.set_focus(None);
+            }
 
             // FIXME: can be more granular.
             self.niri.queue_redraw_all();
@@ -2396,6 +2415,31 @@ impl State {
         }
     }
 
+    /// Transitions the compositor cleanly into a Trusted Attention session: cancels
+    /// transient overlays/grabs, restores the configured keymap, pins the prompt to
+    /// the current active output, updates privacy/focus/pointer state, and redraws.
+    pub fn enter_roadbed_trust_grab(&mut self) {
+        self.niri.cancel_mru();
+        if self.niri.screenshot_ui.close() {
+            self.niri
+                .cursor_manager
+                .set_cursor_image(CursorImageStatus::default_named());
+        }
+        self.cancel_pointing_grabs();
+        if let Some(mut grab) = self.niri.popup_grab.take() {
+            grab.grab.ungrab(PopupUngrabStrategy::All);
+            if grab.has_keyboard_grab {
+                self.niri.seat.get_keyboard().unwrap().unset_grab(self);
+            }
+        }
+        self.restore_configured_keymap();
+        self.niri.roadbed.trust_output = self.niri.layout.active_output().cloned();
+        self.niri.roadbed_sync_privacy_all();
+        self.update_keyboard_focus();
+        self.update_pointer_contents();
+        self.niri.queue_redraw_all();
+    }
+
     pub fn handle_pick_color(&mut self, tx: async_channel::Sender<Option<niri_ipc::PickedColor>>) {
         let pointer = self.niri.seat.get_pointer().unwrap();
         let start_data = PointerGrabStartData {
@@ -3089,6 +3133,7 @@ impl Niri {
                     let (next, trust_ended) = state.niri.send_roadbed_siding_frames();
                     if trust_ended {
                         state.update_keyboard_focus();
+                        state.update_pointer_contents();
                     }
                     TimeoutAction::ToDuration(next)
                 },
@@ -3321,6 +3366,7 @@ impl Niri {
             peer_pid,
             peer_exe_name,
             peer_exe_path,
+            peer_exe_identity,
             has_security_context,
         } = client;
 
@@ -3336,6 +3382,7 @@ impl Niri {
             peer_pid,
             peer_exe_name,
             peer_exe_path,
+            peer_exe_identity,
             has_security_context,
             xx_hotkey_serial: Default::default(),
         });
@@ -3372,8 +3419,68 @@ impl Niri {
             peer_pid: creds.pid,
             peer_exe_name: creds.exe_name,
             peer_exe_path: creds.exe_path,
+            peer_exe_identity: creds.exe_identity,
             has_security_context: false,
         });
+    }
+
+    pub fn is_viewing_roadbed_siding(&self) -> bool {
+        self.layout
+            .active_workspace()
+            .and_then(|ws| ws.name())
+            .is_some_and(|n| n == &self.roadbed.siding.workspace_name)
+    }
+
+    /// Reconciles Siding membership against each window's current workspace so
+    /// windows promoted out of Siding immediately stop getting `BlockSidingSteal`
+    /// and synthetic frame ticks.
+    pub fn reconcile_roadbed_siding(&mut self) {
+        let siding_name = self.roadbed.siding.workspace_name.clone();
+        let mut on_siding: Vec<(u64, String, String, i32)> = Vec::new();
+        let mut on_siding_ids: HashSet<u64> = HashSet::new();
+        for (_, _, ws) in self.layout.workspaces() {
+            if ws.name().map(String::as_str) != Some(siding_name.as_str()) {
+                continue;
+            }
+            for mapped in ws.windows() {
+                let wid = mapped.id().get();
+                on_siding_ids.insert(wid);
+                let (app_id, title) = crate::utils::with_toplevel_role(mapped.toplevel(), |role| {
+                    (
+                        role.app_id.clone().unwrap_or_default(),
+                        role.title.clone().unwrap_or_default(),
+                    )
+                });
+                let pid = mapped.credentials().map(|c| c.pid).unwrap_or(0);
+                on_siding.push((wid, app_id, title, pid));
+            }
+        }
+        for existing in self.roadbed.siding.windows() {
+            if !on_siding_ids.contains(&existing.window_id) {
+                self.roadbed.siding.remove_window(existing.window_id);
+                self.roadbed.siding_handles.remove(&existing.window_id);
+            }
+        }
+        if self.roadbed.siding.enabled {
+            let default_hz = self.roadbed.siding.default_hz;
+            for (wid, app_id, title, pid) in on_siding {
+                if !self.roadbed.siding.is_siding_window(wid) {
+                    let label = app_id.clone();
+                    self.roadbed
+                        .siding
+                        .register_window(roadbed_siding::SidingWindow {
+                            window_id: wid,
+                            label,
+                            app_id,
+                            title,
+                            real_pid: pid,
+                            target_hz: default_hz,
+                            muted: false,
+                            frame_seq: 0,
+                        });
+                }
+            }
+        }
     }
 
     pub fn send_roadbed_siding_frames(&mut self) -> (Duration, bool) {
@@ -3387,10 +3494,22 @@ impl Niri {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let _ = self.roadbed.siding.prune_expired_at(now_unix_secs);
+        self.reconcile_roadbed_siding();
         if !self.roadbed.siding.enabled {
             return (Duration::from_secs(1), trust_ended);
         }
-        let due = self.roadbed.siding.due_frame_ticks(Instant::now());
+        let mut visible_ids: HashSet<u64> = HashSet::new();
+        for (mon, ws_idx, ws) in self.layout.workspaces() {
+            if mon.is_some_and(|m| m.active_workspace_idx() == ws_idx) {
+                for mapped in ws.windows() {
+                    visible_ids.insert(mapped.id().get());
+                }
+            }
+        }
+        let due = self
+            .roadbed
+            .siding
+            .due_frame_ticks_excluding(Instant::now(), &visible_ids);
         if due.is_empty() {
             return (self.roadbed.siding.next_timer_interval(), trust_ended);
         }
@@ -3449,6 +3568,16 @@ impl Niri {
     /// Returns the live `WlSurface` holding Trusted Attention, if any.
     pub fn roadbed_trust_surface(&self) -> Option<WlSurface> {
         self.roadbed.active_trust_surface()
+    }
+
+    /// Returns the output to which Trusted Attention is pinned (falling back to the active
+    /// output only if the pinned output was unplugged).
+    pub fn roadbed_trust_output(&self) -> Option<&Output> {
+        self.roadbed
+            .trust_output
+            .as_ref()
+            .filter(|o| self.output_state.contains_key(*o))
+            .or_else(|| self.layout.active_output())
     }
 
     /// Computes the centered output-local location for the Trusted Attention surface.
@@ -3832,6 +3961,9 @@ impl Niri {
             RedrawState::WaitingForEstimatedVBlankAndQueued(token) => self.event_loop.remove(token),
         }
 
+        if self.roadbed.trust_output.as_ref() == Some(output) {
+            self.roadbed.trust_output = None;
+        }
         self.stop_casts_for_target(CastTarget::output(output));
         self.screencopy_state.remove_output(output);
 
@@ -4134,7 +4266,11 @@ impl Niri {
         extended_bounds: bool,
         pos: Point<f64, Logical>,
     ) -> Option<(Output, &Workspace<Mapped>)> {
-        if self.exit_confirm_dialog.is_open() || self.is_locked() || self.screenshot_ui.is_open() {
+        if self.exit_confirm_dialog.is_open()
+            || self.is_locked()
+            || self.roadbed.trust.is_active()
+            || self.screenshot_ui.is_open()
+        {
             return None;
         }
 
@@ -4169,6 +4305,7 @@ impl Niri {
     pub fn window_under(&self, pos: Point<f64, Logical>) -> Option<&Mapped> {
         if self.exit_confirm_dialog.is_open()
             || self.is_locked()
+            || self.roadbed.trust.is_active()
             || self.screenshot_ui.is_open()
             || self.window_mru_ui.is_open()
         {
@@ -4308,9 +4445,12 @@ impl Niri {
             return rv;
         } else if let Some(trust_surface) = self.roadbed_trust_surface() {
             // Exclusive Trusted Attention grab: block all background pointer and touch input.
-            if self.layout.active_output() == Some(output) {
+            if self.roadbed_trust_output() == Some(output) {
                 let location = self.roadbed_trust_surface_loc(output, &trust_surface);
                 for (popup, offset) in PopupManager::popups_for_surface(&trust_surface) {
+                    if matches!(popup, PopupKind::InputMethod(_)) {
+                        continue;
+                    }
                     let popup_surface = popup.wl_surface();
                     let popup_geo = popup.geometry();
                     let surface_loc = location + offset - popup_geo.loc;
@@ -5074,6 +5214,7 @@ impl Niri {
         };
 
         self.layout.refresh(layout_is_active);
+        self.reconcile_roadbed_siding();
     }
 
     pub fn refresh_idle_inhibit(&mut self) {
@@ -5461,11 +5602,26 @@ impl Niri {
             let exclude =
                 self.roadbed.trust.exclude_from_capture && ctx.target != RenderTarget::Output;
             if !exclude && ctx.target == RenderTarget::Output {
-                if self.layout.active_output() == Some(output) {
+                if self.roadbed_trust_output() == Some(output) {
                     let location = self.roadbed_trust_surface_loc(output, &trust_surface);
                     let bbox =
                         smithay::desktop::utils::bbox_from_surface_tree(&trust_surface, (0, 0));
+                    // Push the compositor-drawn anti-spoof nonce badge first so it renders on top
+                    // even for near-full-height prompts.
+                    let badge_loc = Point::from((
+                        f64::from(location.x + bbox.loc.x),
+                        f64::from(location.y + bbox.loc.y - 34).max(8.0),
+                    ));
+                    if let Some(badge) =
+                        self.roadbed
+                            .render_trust_badge(ctx.renderer, output_scale.x, badge_loc)
+                    {
+                        push(badge.into());
+                    }
                     for (popup, offset) in PopupManager::popups_for_surface(&trust_surface) {
+                        if matches!(popup, PopupKind::InputMethod(_)) {
+                            continue;
+                        }
                         let popup_surface = popup.wl_surface();
                         let popup_geo = popup.geometry();
                         let surface_loc = location + offset - popup_geo.loc;
@@ -5488,16 +5644,6 @@ impl Niri {
                         Kind::Unspecified,
                         &mut |elem| push(elem.into()),
                     );
-                    let badge_loc = Point::from((
-                        f64::from(location.x + bbox.loc.x),
-                        f64::from(location.y + bbox.loc.y - 34).max(8.0),
-                    ));
-                    if let Some(badge) =
-                        self.roadbed
-                            .render_trust_badge(ctx.renderer, output_scale.x, badge_loc)
-                    {
-                        push(badge.into());
-                    }
                 }
                 push(
                     SolidColorRenderElement::from_buffer(
@@ -6582,6 +6728,28 @@ impl Niri {
             for (popup, _) in PopupManager::popups_for_surface(surface) {
                 let surface = popup.wl_surface();
                 send_frames_surface_tree(surface, output, frame_callback_time, None, should_send);
+            }
+        }
+
+        if self.roadbed_trust_output() == Some(output) {
+            if let Some(surface) = self.roadbed_trust_surface() {
+                ignore_primary_output.set(true);
+                send_frames_surface_tree(&surface, output, frame_callback_time, None, should_send);
+
+                for (popup, _) in PopupManager::popups_for_surface(&surface) {
+                    if matches!(popup, PopupKind::InputMethod(_)) {
+                        continue;
+                    }
+                    let popup_surface = popup.wl_surface();
+                    send_frames_surface_tree(
+                        popup_surface,
+                        output,
+                        frame_callback_time,
+                        None,
+                        should_send,
+                    );
+                }
+                ignore_primary_output.set(false);
             }
         }
 
@@ -8627,6 +8795,7 @@ pub struct NewClient {
     pub peer_pid: i32,
     pub peer_exe_name: Option<String>,
     pub peer_exe_path: Option<PathBuf>,
+    pub peer_exe_identity: Option<roadbed_proto::security::PeerExeIdentity>,
     pub has_security_context: bool,
 }
 
@@ -8641,6 +8810,7 @@ impl NewClient {
             peer_pid: 0,
             peer_exe_name: None,
             peer_exe_path: None,
+            peer_exe_identity: None,
             has_security_context: restricted,
         }
     }
@@ -8664,6 +8834,8 @@ pub struct ClientState {
     pub peer_exe_name: Option<String>,
     /// Peer canonical/raw executable path read from `/proc/<pid>/exe`.
     pub peer_exe_path: Option<PathBuf>,
+    /// Kernel-verified `/proc/<pid>/exe` `(dev, ino, uid, mode)` captured at accept time.
+    pub peer_exe_identity: Option<roadbed_proto::security::PeerExeIdentity>,
     /// Whether this client was created via `wp_security_context_v1` or the restricted socket.
     pub has_security_context: bool,
     /// Serial and deadline for xdg-activation tokens minting from xx-hotkey.

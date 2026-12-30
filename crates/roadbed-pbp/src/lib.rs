@@ -18,14 +18,19 @@ pub enum TopologyMode {
 }
 
 impl TopologyMode {
-    pub fn parse(raw: &str) -> Self {
+    pub fn parse_strict(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "span" | "span-32x9" | "span_32x9" | "32x9" => Self::Span32x9,
+            "dual" => Some(Self::Dual),
+            "span" | "span-32x9" | "span_32x9" | "32x9" => Some(Self::Span32x9),
             "focus" | "focus-center-rails" | "focus_center_rails" | "rails" => {
-                Self::FocusCenterRails
+                Some(Self::FocusCenterRails)
             }
-            _ => Self::Dual,
+            _ => None,
         }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        Self::parse_strict(raw).unwrap_or(Self::Dual)
     }
 
     pub fn as_u32(self) -> u32 {

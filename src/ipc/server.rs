@@ -733,11 +733,16 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
             Response::RoadbedPbpState(st)
         }
         Request::RoadbedPbpSetMode { mode } => {
-            let parsed = roadbed_pbp::TopologyMode::parse(&mode);
-            if parsed != roadbed_pbp::TopologyMode::Dual {
-                return Err(String::from(
-                    "PBP virtual spanning modes are not implemented in v0.1.0; only dual mode is supported",
-                ));
+            match roadbed_pbp::TopologyMode::parse_strict(&mode) {
+                Some(roadbed_pbp::TopologyMode::Dual) => {}
+                Some(_) => {
+                    return Err(String::from(
+                        "PBP virtual spanning modes are not implemented in v0.1.0; only dual mode is supported",
+                    ));
+                }
+                None => {
+                    return Err(format!("unknown PBP topology mode '{mode}'"));
+                }
             }
             let (tx, rx) = async_channel::bounded(1);
             ctx.event_loop.insert_idle(move |state| {

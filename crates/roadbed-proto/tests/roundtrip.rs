@@ -286,9 +286,13 @@ fn privileged_socket_is_0600_and_isolates_globals() {
         );
     }
 
-    // Drop removes the socket and lock file only while inode matches.
+    // Drop removes the socket only while inode matches, and keeps the lock file inode stable.
+    let mut lock_os = sock_path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = std::path::PathBuf::from(lock_os);
     drop(guard);
     assert!(!sock_path.exists());
+    assert!(lock_path.exists());
     let _ = fs::remove_dir_all(sock_path.parent().unwrap());
 }
 

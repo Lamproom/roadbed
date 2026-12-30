@@ -242,10 +242,18 @@ impl SidingEngine {
     }
 
     /// Returns `(window_id, sequence, target_hz)` for every Siding window whose
-    /// synthetic frame callback interval has elapsed as of `now`.
-    pub fn due_frame_ticks(&mut self, now: Instant) -> Vec<(u64, u64, u32)> {
+    /// synthetic frame callback interval has elapsed as of `now`, excluding
+    /// any window IDs in `skip_ids` (e.g. windows currently on a visible workspace).
+    pub fn due_frame_ticks_excluding(
+        &mut self,
+        now: Instant,
+        skip_ids: &std::collections::HashSet<u64>,
+    ) -> Vec<(u64, u64, u32)> {
         let mut due = Vec::new();
         for (&window_id, slot) in &mut self.frame_slots {
+            if skip_ids.contains(&window_id) {
+                continue;
+            }
             let interval = Duration::from_secs_f64(1.0 / f64::from(slot.target_hz));
             let ready = match slot.last_sent {
                 None => true,
@@ -261,6 +269,12 @@ impl SidingEngine {
             }
         }
         due
+    }
+
+    /// Returns `(window_id, sequence, target_hz)` for every Siding window whose
+    /// synthetic frame callback interval has elapsed as of `now`.
+    pub fn due_frame_ticks(&mut self, now: Instant) -> Vec<(u64, u64, u32)> {
+        self.due_frame_ticks_excluding(now, &std::collections::HashSet::new())
     }
 
     /// Recommended poll interval for the compositor Calloop timer.

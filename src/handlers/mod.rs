@@ -359,6 +359,9 @@ fn subsurface_root_and_offset(surface: &WlSurface) -> (WlSurface, Point<f64, Log
 
 impl InputMethodHandler for State {
     fn new_popup(&mut self, surface: PopupSurface) {
+        if self.niri.roadbed.trust.is_active() {
+            return;
+        }
         let popup = PopupKind::InputMethod(surface);
         if let Some(output) = self.output_for_popup(&popup) {
             let scale = output.current_scale();
@@ -674,6 +677,7 @@ impl SecurityContextHandler for State {
                     peer_pid: 0,
                     peer_exe_name: None,
                     peer_exe_path: None,
+                    peer_exe_identity: None,
                     has_security_context: true,
                 });
             })
@@ -992,13 +996,8 @@ impl XdgActivationHandler for State {
         surface: WlSurface,
     ) {
         if token_data.timestamp.elapsed() < XDG_ACTIVATION_TOKEN_TIMEOUT {
-            let active_is_siding = self.niri.roadbed.viewing_siding
-                || self
-                    .niri
-                    .layout
-                    .active_workspace()
-                    .and_then(|ws| ws.name())
-                    .is_some_and(|n| n == &self.niri.roadbed.siding.workspace_name);
+            self.niri.reconcile_roadbed_siding();
+            let active_is_siding = self.niri.is_viewing_roadbed_siding();
             if let Some((mapped, _)) = self.niri.layout.find_window_and_output_mut(&surface) {
                 let wid = mapped.id().get();
                 if self

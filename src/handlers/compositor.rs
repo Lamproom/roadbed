@@ -231,7 +231,7 @@ impl CompositorHandler for State {
                         || (siding_ws_id.is_some() && effective_workspace_id == siding_ws_id);
                     let effective_activate = if is_siding_target
                         && self.niri.roadbed.siding.focus_steal_immunity
-                        && !self.niri.roadbed.viewing_siding
+                        && !self.niri.is_viewing_roadbed_siding()
                     {
                         ActivateWindow::No
                     } else {
@@ -564,6 +564,16 @@ impl CompositorHandler for State {
 
                     return;
                 }
+            }
+        }
+
+        // This might be a Trusted Attention surface (including bare wl_surface with no role).
+        if let Some(trust_surface) = self.niri.roadbed_trust_surface() {
+            if trust_surface == root_surface {
+                if let Some(output) = self.niri.roadbed_trust_output().cloned() {
+                    self.niri.queue_redraw(&output);
+                }
+                return;
             }
         }
 

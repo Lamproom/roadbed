@@ -69,8 +69,12 @@ pub struct RoadbedState {
     trust_badge_cache: RefCell<TrustBadgeCache>,
     /// Next numeric surface id assigned to a Trusted Attention surface.
     pub next_attention_id: u64,
-    /// Whether the compositor is currently viewing the Siding workspace.
-    pub viewing_siding: bool,
+    /// Output to which the active Trusted Attention surface is pinned.
+    pub trust_output: Option<smithay::output::Output>,
+    /// Allows in-process unit tests that bypass `zlr_attention_surface_v1` to keep
+    /// synthetic sessions alive across the 16 ms prune timer.
+    #[cfg(test)]
+    pub skip_missing_trust_handle: bool,
 }
 
 impl RoadbedState {
@@ -108,7 +112,7 @@ impl RoadbedState {
             ),
             pbp: PbpEngine::new(
                 cfg.pbp.enabled,
-                TopologyMode::parse(&cfg.pbp.mode),
+                TopologyMode::Dual,
                 cfg.pbp.outputs.clone(),
                 cfg.pbp.physical_mm_override.as_deref(),
             ),
@@ -127,7 +131,9 @@ impl RoadbedState {
             attention_wl_surfaces: HashMap::new(),
             trust_badge_cache: RefCell::new(None),
             next_attention_id: 1,
-            viewing_siding: false,
+            trust_output: None,
+            #[cfg(test)]
+            skip_missing_trust_handle: false,
         }
     }
 
@@ -192,9 +198,10 @@ impl RoadbedState {
         surf.is_alive().then(|| surf.clone())
     }
 
-    /// Invalidates the cached nonce badge texture when a Trust session ends.
-    pub fn clear_trust_badge(&self) {
+    /// Invalidates the cached nonce badge texture and clears the pinned output when a Trust session ends.
+    pub fn clear_trust_badge(&mut self) {
         *self.trust_badge_cache.borrow_mut() = None;
+        self.trust_output = None;
     }
 
     /// Renders a compositor-owned anti-spoof badge showing the session nonce.
@@ -241,10 +248,14 @@ impl RoadbedState {
             .trust
             .active_session()
             .map(|s| {
-                let handle_dead = self
-                    .attention_surfaces
-                    .get(&s.surface_id)
-                    .is_none_or(|h| !h.is_alive());
+                #[cfg(test)]
+                let missing_is_dead = !self.skip_missing_trust_handle;
+                #[cfg(not(test))]
+                let missing_is_dead = true;
+                let handle_dead = match self.attention_surfaces.get(&s.surface_id) {
+                    Some(h) => !h.is_alive(),
+                    None => missing_is_dead,
+                };
                 let wl_dead = self
                     .attention_wl_surfaces
                     .get(&s.surface_id)

@@ -804,14 +804,25 @@ impl State {
 
         if result.should_forward() {
             // Forward the key to client.
-            keyboard.input_forward(
-                self,
-                event.key_code(),
-                event.state(),
-                serial,
-                time,
-                mods_changed,
-            );
+            if self.niri.roadbed.trust.is_active() {
+                keyboard.input_forward_bypassing_grab(
+                    self,
+                    event.key_code(),
+                    event.state(),
+                    serial,
+                    time,
+                    true,
+                );
+            } else {
+                keyboard.input_forward(
+                    self,
+                    event.key_code(),
+                    event.state(),
+                    serial,
+                    time,
+                    mods_changed,
+                );
+            }
         } else if mods_changed {
             keyboard.advertise_modifier_state(self);
         }
@@ -3755,10 +3766,12 @@ impl State {
                 // FIXME: granular.
                 self.niri.queue_redraw_all();
             } else if let Some(output) = self.niri.output_under_cursor() {
-                self.niri.layout.focus_output(&output);
+                if !self.niri.roadbed.trust.is_active() {
+                    self.niri.layout.focus_output(&output);
 
-                // FIXME: granular.
-                self.niri.queue_redraw_all();
+                    // FIXME: granular.
+                    self.niri.queue_redraw_all();
+                }
             }
         };
 
@@ -4453,10 +4466,12 @@ impl State {
                             // FIXME: granular.
                             self.niri.queue_redraw_all();
                         } else if let Some(output) = under.output {
-                            self.niri.layout.focus_output(&output);
+                            if !self.niri.roadbed.trust.is_active() {
+                                self.niri.layout.focus_output(&output);
 
-                            // FIXME: granular.
-                            self.niri.queue_redraw_all();
+                                // FIXME: granular.
+                                self.niri.queue_redraw_all();
+                            }
                         }
                         self.niri.focus_layer_surface_if_on_demand(under.layer);
                     }
@@ -5098,10 +5113,12 @@ impl State {
                 // FIXME: granular.
                 self.niri.queue_redraw_all();
             } else if let Some(output) = under.output {
-                self.niri.layout.focus_output(&output);
+                if !self.niri.roadbed.trust.is_active() {
+                    self.niri.layout.focus_output(&output);
 
-                // FIXME: granular.
-                self.niri.queue_redraw_all();
+                    // FIXME: granular.
+                    self.niri.queue_redraw_all();
+                }
             }
             self.niri.focus_layer_surface_if_on_demand(under.layer);
         };
