@@ -10,6 +10,11 @@ use std::time::Duration;
 use calloop::EventLoop;
 use calloop_wayland_source::WaylandSource;
 use single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+use smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1;
+use smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::{
+    self, ExtSessionLockSurfaceV1,
+};
+use smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::ExtSessionLockV1;
 use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
 use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibitor_v1::{self, ZwpKeyboardShortcutsInhibitorV1};
 use smithay::reexports::wayland_protocols::wp::single_pixel_buffer;
@@ -77,6 +82,7 @@ pub struct State {
     pub spbm: Option<WpSinglePixelBufferManagerV1>,
     pub viewporter: Option<WpViewporter>,
     pub ksim: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
+    pub session_lock_manager: Option<ExtSessionLockManagerV1>,
     pub hotkey_manager: Option<XxHotkeyManagerV1>,
     pub input_method_manager: Option<ZwpInputMethodManagerV2>,
     pub input_method: Option<ZwpInputMethodV2>,
@@ -310,6 +316,7 @@ impl Client {
             spbm: None,
             viewporter: None,
             ksim: None,
+            session_lock_manager: None,
             hotkey_manager: None,
             input_method_manager: None,
             input_method: None,
@@ -567,6 +574,24 @@ impl State {
         positioner.destroy();
         (surface, xdg_surface, popup)
     }
+
+    pub fn lock_session(
+        &mut self,
+    ) -> (ExtSessionLockV1, Vec<(WlSurface, ExtSessionLockSurfaceV1)>) {
+        let mgr = self.session_lock_manager.as_ref().unwrap().clone();
+        let viewporter = self.viewporter.as_ref().unwrap().clone();
+        let lock = mgr.lock(&self.qh, ());
+        let outputs: Vec<_> = self.outputs.keys().cloned().collect();
+        let mut surfaces = Vec::new();
+        for output in outputs {
+            let surface = self.create_surface();
+            let viewport = viewporter.get_viewport(&surface, &self.qh, ());
+            let lock_surface =
+                lock.get_lock_surface(&surface, &output, &self.qh, (surface.clone(), viewport));
+            surfaces.push((surface, lock_surface));
+        }
+        (lock, surfaces)
+    }
 }
 
 impl Window {
@@ -803,6 +828,9 @@ impl Dispatch<WlRegistry, ()> for State {
                         ZwpKeyboardShortcutsInhibitManagerV1::interface().version,
                     );
                     state.ksim = Some(registry.bind(name, version, qh, ()));
+                } else if interface == ExtSessionLockManagerV1::interface().name {
+                    let version = min(version, ExtSessionLockManagerV1::interface().version);
+                    state.session_lock_manager = Some(registry.bind(name, version, qh, ()));
                 } else if interface == XxHotkeyManagerV1::interface().name {
                     let version = min(version, XxHotkeyManagerV1::interface().version);
                     state.hotkey_manager = Some(registry.bind(name, version, qh, ()));
@@ -1244,6 +1272,36 @@ wayland_client::delegate_noop!(State: ignore ZwpInputMethodV2);
 wayland_client::delegate_noop!(State: ZwpVirtualKeyboardManagerV1);
 wayland_client::delegate_noop!(State: ZwpVirtualKeyboardV1);
 wayland_client::delegate_noop!(State: XdgPositioner);
+wayland_client::delegate_noop!(State: ExtSessionLockManagerV1);
+wayland_client::delegate_noop!(State: ignore ExtSessionLockV1);
+
+impl Dispatch<ExtSessionLockSurfaceV1, (WlSurface, WpViewport)> for State {
+    fn event(
+        state: &mut Self,
+        proxy: &ExtSessionLockSurfaceV1,
+        event: <ExtSessionLockSurfaceV1 as wayland_client::Proxy>::Event,
+        (surface, viewport): &(WlSurface, WpViewport),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let ext_session_lock_surface_v1::Event::Configure {
+            serial,
+            width,
+            height,
+        } = event
+        {
+            proxy.ack_configure(serial);
+            if let Some(spbm) = &state.spbm {
+                let buf = spbm.create_u32_rgba_buffer(0, 0, 0, u32::MAX, qh, ());
+                surface.attach(Some(&buf), 0, 0);
+            }
+            if width > 0 && height > 0 {
+                viewport.set_destination(width as i32, height as i32);
+            }
+            surface.commit();
+        }
+    }
+}
 
 impl Dispatch<XdgPopup, ()> for State {
     fn event(

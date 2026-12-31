@@ -2240,3 +2240,557 @@ input {
         );
     }
 }
+
+fn ipc_connect(f: &mut Fixture) -> std::os::unix::net::UnixStream {
+    let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+    client.set_nonblocking(true).unwrap();
+    f.niri_state().connect_test_ipc_client(server);
+    client
+}
+
+fn ipc_send_request(stream: &mut std::os::unix::net::UnixStream, req: &niri_ipc::Request) {
+    use std::io::Write as _;
+    let mut line = serde_json::to_vec(req).unwrap();
+    line.push(b'\n');
+    stream.write_all(&line).unwrap();
+}
+
+fn ipc_try_read_line(
+    stream: &mut std::os::unix::net::UnixStream,
+    buf: &mut Vec<u8>,
+) -> Option<String> {
+    use std::io::Read as _;
+    let mut tmp = [0u8; 4096];
+    loop {
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let line = buf.drain(..=pos).collect::<Vec<_>>();
+            return Some(String::from_utf8(line).unwrap());
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => return None,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return None,
+            Err(err) => panic!("ipc read error: {err}"),
+        }
+    }
+}
+
+fn ipc_wait_line(
+    f: &mut Fixture,
+    stream: &mut std::os::unix::net::UnixStream,
+    buf: &mut Vec<u8>,
+) -> String {
+    for _ in 0..200 {
+        f.state.server.dispatch();
+        f.dispatch();
+        if let Some(line) = ipc_try_read_line(stream, buf) {
+            return line;
+        }
+        std::thread::yield_now();
+    }
+    panic!("timed out waiting for IPC line");
+}
+
+fn ipc_call(f: &mut Fixture, req: niri_ipc::Request) -> niri_ipc::Response {
+    let mut stream = ipc_connect(f);
+    let mut buf = Vec::new();
+    ipc_send_request(&mut stream, &req);
+    let line = ipc_wait_line(f, &mut stream, &mut buf);
+    let reply: niri_ipc::Reply = serde_json::from_str(&line).unwrap();
+    reply.expect("IPC reply error")
+}
+
+fn start_trust_session(f: &mut Fixture, client_id: u64, trust_wl: ServerWlSurface) {
+    let exe = std::env::current_exe().unwrap();
+    let exe_id = ExeIdentity::from_path(&exe).unwrap();
+    f.niri()
+        .roadbed
+        .trust
+        .set_allow_bins(vec![exe.display().to_string()]);
+    f.niri()
+        .roadbed
+        .trust
+        .set_require_root_owned_for_tests(false);
+    let session = f
+        .niri()
+        .roadbed
+        .trust
+        .begin_session(client_id, Some(&exe_id), "approve".into())
+        .unwrap();
+    f.niri()
+        .roadbed
+        .attention_wl_surfaces
+        .insert(session.surface_id, trust_wl);
+    f.niri().roadbed.skip_missing_trust_handle = true;
+    f.niri_state().enter_roadbed_trust_grab();
+}
+
+#[test]
+fn roadbed_ipc_info_reports_lock_activation_and_redacts_cursor() {
+    let mut f = Fixture::new();
+    f.add_output(1, (2560, 1440));
+    let id = f.add_client();
+    let _surface = map_window(&mut f, id, Some("trust-ui"));
+    let trust_wl = f
+        .niri()
+        .layout
+        .windows()
+        .next()
+        .unwrap()
+        .1
+        .toplevel()
+        .wl_surface()
+        .clone();
+
+    let pointer = f.niri().seat.get_pointer().unwrap();
+    let state = f.niri_state();
+    pointer.motion(
+        state,
+        None,
+        &MotionEvent {
+            location: Point::<f64, Logical>::from((640.5, 320.25)),
+            serial: SERIAL_COUNTER.next_serial(),
+            time: InputTime::from_micros(10),
+        },
+    );
+
+    let niri_ipc::Response::RoadbedInfo(info) = ipc_call(&mut f, niri_ipc::Request::RoadbedInfo)
+    else {
+        panic!("expected RoadbedInfo");
+    };
+    assert!(!info.locked);
+    assert!(info.honors_activation);
+    assert!(!info.trust_active);
+    assert_eq!((info.cursor_x, info.cursor_y), (640.5, 320.25));
+
+    start_trust_session(&mut f, 401, trust_wl);
+    let niri_ipc::Response::RoadbedInfo(trust_info) =
+        ipc_call(&mut f, niri_ipc::Request::RoadbedInfo)
+    else {
+        panic!("expected RoadbedInfo");
+    };
+    assert!(trust_info.trust_active);
+    assert!(!trust_info.locked);
+    assert!(trust_info.honors_activation);
+    assert_eq!((trust_info.cursor_x, trust_info.cursor_y), (0.0, 0.0));
+
+    assert!(f.niri().roadbed.trust.end_session(401));
+    f.niri().roadbed.clear_trust_badge();
+    f.niri_state().update_keyboard_focus();
+
+    let niri_ipc::Response::RoadbedInfo(after_trust) =
+        ipc_call(&mut f, niri_ipc::Request::RoadbedInfo)
+    else {
+        panic!("expected RoadbedInfo");
+    };
+    assert!(!after_trust.trust_active);
+    assert_eq!(
+        (after_trust.cursor_x, after_trust.cursor_y),
+        (640.5, 320.25)
+    );
+
+    let (lock, lock_surfaces) = f.client(id).state.lock_session();
+    f.double_roundtrip(id);
+    assert!(f.niri().is_locked());
+
+    let niri_ipc::Response::RoadbedInfo(locked_info) =
+        ipc_call(&mut f, niri_ipc::Request::RoadbedInfo)
+    else {
+        panic!("expected RoadbedInfo");
+    };
+    assert!(locked_info.locked);
+    assert!(locked_info.honors_activation);
+    assert_eq!((locked_info.cursor_x, locked_info.cursor_y), (0.0, 0.0));
+
+    for (_wl, ls) in lock_surfaces {
+        ls.destroy();
+    }
+    lock.unlock_and_destroy();
+    f.roundtrip(id);
+    assert!(!f.niri().is_locked());
+
+    let niri_ipc::Response::RoadbedInfo(unlocked_info) =
+        ipc_call(&mut f, niri_ipc::Request::RoadbedInfo)
+    else {
+        panic!("expected RoadbedInfo");
+    };
+    assert!(!unlocked_info.locked);
+    assert_eq!(
+        (unlocked_info.cursor_x, unlocked_info.cursor_y),
+        (640.5, 320.25)
+    );
+}
+
+#[test]
+fn roadbed_ipc_layers_reports_global_coords_layer_and_pid_on_secondary_output() {
+    use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer as WlrLayer;
+    use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::Anchor;
+
+    let mut f = Fixture::new();
+    f.add_output(1, (2560, 1440));
+    f.add_output(2, (2560, 1440));
+    let id = f.add_client();
+    f.roundtrip(id);
+    let out1 = f.client(id).output("headless-1");
+    let out2 = f.client(id).output("headless-2");
+
+    let bar_surf = {
+        let layer = f
+            .client(id)
+            .create_layer(Some(&out2), WlrLayer::Top, "bar-anchor");
+        let surface = layer.surface.clone();
+        layer.set_configure_props(crate::tests::client::LayerConfigureProps {
+            anchor: Some(Anchor::Top | Anchor::Left),
+            size: Some((320, 48)),
+            margin: Some(crate::tests::client::LayerMargin {
+                top: 40,
+                left: 100,
+                right: 0,
+                bottom: 0,
+            }),
+            ..Default::default()
+        });
+        layer.commit();
+        surface
+    };
+    let drawer_surf = {
+        let layer = f
+            .client(id)
+            .create_layer(Some(&out1), WlrLayer::Overlay, "gantry-drawer");
+        let surface = layer.surface.clone();
+        layer.set_configure_props(crate::tests::client::LayerConfigureProps {
+            anchor: Some(Anchor::Top | Anchor::Left),
+            size: Some((200, 120)),
+            ..Default::default()
+        });
+        layer.commit();
+        surface
+    };
+    f.double_roundtrip(id);
+
+    {
+        let layer = f.client(id).layer(&bar_surf);
+        layer.attach_new_buffer();
+        layer.set_size(320, 48);
+        layer.ack_last_and_commit();
+    }
+    {
+        let layer = f.client(id).layer(&drawer_surf);
+        layer.attach_new_buffer();
+        layer.set_size(200, 120);
+        layer.ack_last_and_commit();
+    }
+    f.double_roundtrip(id);
+
+    let niri_ipc::Response::RoadbedLayers(layers) =
+        ipc_call(&mut f, niri_ipc::Request::RoadbedLayers)
+    else {
+        panic!("expected RoadbedLayers");
+    };
+    let self_pid = Some(std::process::id() as i32);
+
+    let bar = layers
+        .iter()
+        .find(|l| l.namespace == "bar-anchor")
+        .expect("bar-anchor layer");
+    assert_eq!(bar.output, "headless-2");
+    assert_eq!(bar.layer, "top");
+    assert_eq!(
+        (bar.x, bar.y, bar.width, bar.height),
+        (2660.0, 40.0, 320.0, 48.0)
+    );
+    assert_eq!(bar.pid, self_pid);
+
+    let drawer = layers
+        .iter()
+        .find(|l| l.namespace == "gantry-drawer")
+        .expect("gantry-drawer layer");
+    assert_eq!(drawer.output, "headless-1");
+    assert_eq!(drawer.layer, "overlay");
+    assert_eq!(
+        (drawer.x, drawer.y, drawer.width, drawer.height),
+        (0.0, 0.0, 200.0, 120.0)
+    );
+    assert_eq!(drawer.pid, self_pid);
+}
+
+fn ipc_drain_pointer_press_lines(
+    f: &mut Fixture,
+    stream: &mut std::os::unix::net::UnixStream,
+    buf: &mut Vec<u8>,
+    dispatches: usize,
+) -> Vec<String> {
+    let mut presses = Vec::new();
+    for _ in 0..dispatches {
+        f.state.server.dispatch();
+        f.dispatch();
+        while let Some(line) = ipc_try_read_line(stream, buf) {
+            let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if value.get("RoadbedPointerPress").is_some() {
+                presses.push(line);
+            }
+        }
+    }
+    presses
+}
+
+#[test]
+fn roadbed_ipc_pointer_press_emits_json_and_suppresses_during_trust_and_lock() {
+    let mut f = Fixture::new();
+    f.add_output(1, (2560, 1440));
+    f.add_output(2, (2560, 1440));
+    let id = f.add_client();
+    let _surface = map_window(&mut f, id, Some("trust-ui"));
+    let trust_wl = f
+        .niri()
+        .layout
+        .windows()
+        .next()
+        .unwrap()
+        .1
+        .toplevel()
+        .wl_surface()
+        .clone();
+
+    let mut stream = ipc_connect(&mut f);
+    let mut buf = Vec::new();
+    ipc_send_request(&mut stream, &niri_ipc::Request::EventStream);
+    let reply_line = ipc_wait_line(&mut f, &mut stream, &mut buf);
+    let reply: niri_ipc::Reply = serde_json::from_str(&reply_line).unwrap();
+    assert!(matches!(reply, Ok(niri_ipc::Response::Handled)));
+
+    // Drain initial replicated state events.
+    assert!(ipc_drain_pointer_press_lines(&mut f, &mut stream, &mut buf, 20).is_empty());
+
+    let pointer = f.niri().seat.get_pointer().unwrap();
+    let state = f.niri_state();
+    pointer.motion(
+        state,
+        None,
+        &MotionEvent {
+            location: Point::<f64, Logical>::from((2700.0, 120.5)),
+            serial: SERIAL_COUNTER.next_serial(),
+            time: InputTime::from_micros(100),
+        },
+    );
+    state.process_input_event(InputEvent::<TestInputBackend>::PointerButton {
+        event: TestPointerButtonEvent {
+            time: InputTime::from_micros(110),
+            code: 272,
+            state: ButtonState::Pressed,
+        },
+    });
+    state.process_input_event(InputEvent::<TestInputBackend>::PointerButton {
+        event: TestPointerButtonEvent {
+            time: InputTime::from_micros(120),
+            code: 272,
+            state: ButtonState::Released,
+        },
+    });
+
+    let presses = ipc_drain_pointer_press_lines(&mut f, &mut stream, &mut buf, 20);
+    assert_eq!(
+        presses.len(),
+        1,
+        "expected exactly one RoadbedPointerPress for press+release, got {presses:?}"
+    );
+    let value: serde_json::Value = serde_json::from_str(&presses[0]).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "RoadbedPointerPress": {
+                "x": 2700.0,
+                "y": 120.5,
+                "button": 272
+            }
+        })
+    );
+    let event: niri_ipc::Event = serde_json::from_str(&presses[0]).unwrap();
+    assert!(matches!(
+        event,
+        niri_ipc::Event::RoadbedPointerPress {
+            x: 2700.0,
+            y: 120.5,
+            button: 272
+        }
+    ));
+
+    // Suppressed during Trusted Attention.
+    start_trust_session(&mut f, 402, trust_wl);
+    let state = f.niri_state();
+    state.process_input_event(InputEvent::<TestInputBackend>::PointerButton {
+        event: TestPointerButtonEvent {
+            time: InputTime::from_micros(130),
+            code: 272,
+            state: ButtonState::Pressed,
+        },
+    });
+    state.process_input_event(InputEvent::<TestInputBackend>::PointerButton {
+        event: TestPointerButtonEvent {
+            time: InputTime::from_micros(140),
+            code: 272,
+            state: ButtonState::Released,
+        },
+    });
+    let during_trust = ipc_drain_pointer_press_lines(&mut f, &mut stream, &mut buf, 20);
+    assert!(
+        during_trust.is_empty(),
+        "RoadbedPointerPress leaked during Trust: {during_trust:?}"
+    );
+    assert!(f.niri().roadbed.trust.end_session(402));
+    f.niri().roadbed.clear_trust_badge();
+    f.niri_state().update_keyboard_focus();
+
+    // Suppressed while session is locked.
+    let (lock, lock_surfaces) = f.client(id).state.lock_session();
+    f.double_roundtrip(id);
+    assert!(f.niri().is_locked());
+    let state = f.niri_state();
+    state.process_input_event(InputEvent::<TestInputBackend>::PointerButton {
+        event: TestPointerButtonEvent {
+            time: InputTime::from_micros(150),
+            code: 272,
+            state: ButtonState::Pressed,
+        },
+    });
+    state.process_input_event(InputEvent::<TestInputBackend>::PointerButton {
+        event: TestPointerButtonEvent {
+            time: InputTime::from_micros(160),
+            code: 272,
+            state: ButtonState::Released,
+        },
+    });
+    let during_lock = ipc_drain_pointer_press_lines(&mut f, &mut stream, &mut buf, 20);
+    assert!(
+        during_lock.is_empty(),
+        "RoadbedPointerPress leaked during session lock: {during_lock:?}"
+    );
+    for (_wl, ls) in lock_surfaces {
+        ls.destroy();
+    }
+    lock.unlock_and_destroy();
+    f.roundtrip(id);
+    assert!(!f.niri().is_locked());
+
+    // Emits again after unlock.
+    let state = f.niri_state();
+    state.process_input_event(InputEvent::<TestInputBackend>::PointerButton {
+        event: TestPointerButtonEvent {
+            time: InputTime::from_micros(170),
+            code: 273,
+            state: ButtonState::Pressed,
+        },
+    });
+    let after_unlock = ipc_drain_pointer_press_lines(&mut f, &mut stream, &mut buf, 20);
+    assert_eq!(
+        after_unlock.len(),
+        1,
+        "expected one RoadbedPointerPress after unlock, got {after_unlock:?}"
+    );
+    let event: niri_ipc::Event = serde_json::from_str(&after_unlock[0]).unwrap();
+    assert!(matches!(
+        event,
+        niri_ipc::Event::RoadbedPointerPress {
+            x: 2700.0,
+            y: 120.5,
+            button: 273
+        }
+    ));
+}
+
+#[test]
+fn ime_release_clears_bind_repeat_and_preserves_other_key_repeat() {
+    use std::os::fd::AsFd as _;
+    use std::time::Duration;
+
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let id_a = f.add_client();
+    let _surface_a = map_window(&mut f, id_a, Some("app"));
+
+    let id_b = f.add_client();
+    let vk = f.client(id_b).state.virtual_keyboard();
+    let devnull = std::fs::File::open("/dev/null").unwrap();
+    vk.keymap(
+        wl_keyboard::KeymapFormat::NoKeymap as u32,
+        devnull.as_fd(),
+        0,
+    );
+    f.roundtrip(id_b);
+
+    // Press virtual key B (evdev 31 / Keycode 39) before IME grab so it is tracked by source.
+    vk.key(1, 31, wl_keyboard::KeyState::Pressed as u32);
+    f.roundtrip(id_b);
+
+    // Press physical key A (Keycode 38) so key_repeat is armed for key 38.
+    f.niri_state()
+        .process_input_event(InputEvent::<TestInputBackend>::Keyboard {
+            event: TestKeyboardKeyEvent {
+                time: InputTime::from_micros(100),
+                code: Keycode::new(38),
+                state: KeyState::Pressed,
+                count: 1,
+            },
+        });
+    assert!(f.niri().key_repeat.is_repeating());
+
+    // Arm a synthetic bind_repeat_timer to confirm N8-1 clears it on IME release.
+    let token = f
+        .niri()
+        .event_loop
+        .insert_source(
+            calloop::timer::Timer::from_duration(Duration::from_secs(60)),
+            |_, _, _| calloop::timer::TimeoutAction::Drop,
+        )
+        .unwrap();
+    f.niri().bind_repeat_timer = Some(token);
+
+    // Grab IME keyboard and release unrelated virtual key B through forward_input_method_key.
+    let _grab = f.client(id_b).state.grab_input_method_keyboard();
+    f.roundtrip(id_b);
+    vk.key(2, 31, wl_keyboard::KeyState::Released as u32);
+    f.roundtrip(id_b);
+
+    assert!(
+        f.niri().bind_repeat_timer.is_none(),
+        "IME release must cancel bind_repeat_timer (N8-1)"
+    );
+    assert!(
+        f.niri().key_repeat.is_repeating(),
+        "releasing an unrelated key via IME must preserve key A's repeat (N8-3)"
+    );
+
+    // Release physical key A, confirm repeat stops.
+    f.niri_state()
+        .process_input_event(InputEvent::<TestInputBackend>::Keyboard {
+            event: TestKeyboardKeyEvent {
+                time: InputTime::from_micros(200),
+                code: Keycode::new(38),
+                state: KeyState::Released,
+                count: 2,
+            },
+        });
+    assert!(!f.niri().key_repeat.is_repeating());
+
+    // Drop grab, press virtual key C (evdev 32 / Keycode 40) so it is the repeating key,
+    // then grab IME and release virtual key C through forward_input_method_key.
+    f.client(id_b)
+        .state
+        .input_method_grab
+        .take()
+        .unwrap()
+        .release();
+    f.roundtrip(id_b);
+    vk.key(3, 32, wl_keyboard::KeyState::Pressed as u32);
+    f.roundtrip(id_b);
+    assert!(f.niri().key_repeat.is_repeating());
+
+    let _grab = f.client(id_b).state.grab_input_method_keyboard();
+    f.roundtrip(id_b);
+    vk.key(4, 32, wl_keyboard::KeyState::Released as u32);
+    f.roundtrip(id_b);
+    assert!(
+        !f.niri().key_repeat.is_repeating(),
+        "releasing the matching repeating key via IME must stop key_repeat (N8-3)"
+    );
+}
