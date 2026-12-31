@@ -122,6 +122,9 @@ impl EventStreamStatePart for EventStreamState {
     }
 
     fn apply(&mut self, event: Event) -> Option<Event> {
+        if matches!(event, Event::RoadbedPointerPress { .. }) {
+            return Some(event);
+        }
         let event = self.workspaces.apply(event)?;
         let event = self.windows.apply(event)?;
         let event = self.keyboard_layouts.apply(event)?;

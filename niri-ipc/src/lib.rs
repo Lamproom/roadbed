@@ -139,6 +139,8 @@ pub enum Request {
     RoadbedDrawerStatus,
     /// Query exact screen-space tiled and floating window rectangles.
     RoadbedWindowRects,
+    /// Query mapped layer-shell surfaces with global logical geometry and client PIDs.
+    RoadbedLayers,
     /// Query Trusted Attention overlay and blocked synthetic input status.
     RoadbedTrustStatus,
     /// Query capture-plane privacy redaction rules and screencast count.
@@ -226,6 +228,8 @@ pub enum Response {
     RoadbedDrawerStatus(roadbed::RoadbedDrawerStatus),
     /// Exact screen-space tiled and floating window rectangles.
     RoadbedWindowRects(Vec<roadbed::RoadbedWindowRect>),
+    /// Mapped layer-shell surfaces with global logical geometry and client PIDs.
+    RoadbedLayers(Vec<roadbed::RoadbedLayerSurface>),
     /// Trusted Attention overlay status.
     RoadbedTrustStatus(roadbed::RoadbedTrustStatus),
     /// Capture-plane privacy redaction status.
@@ -2162,6 +2166,15 @@ pub enum Event {
         /// Note that this only indicates the [`Action::ToggleTouchpad`] state. The touchpad can be
         /// disabled in hardware, or via `input { touchpad { off; } }`—this is not reflected here.
         on: bool,
+    },
+    /// A pointer button was pressed while neither session-locked nor in Trusted Attention.
+    RoadbedPointerPress {
+        /// Global logical pointer X coordinate.
+        x: f64,
+        /// Global logical pointer Y coordinate.
+        y: f64,
+        /// Linux input event button code (for example `272` for left mouse button).
+        button: u32,
     },
 }
 

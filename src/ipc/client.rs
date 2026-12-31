@@ -525,6 +525,9 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
                     Event::TouchpadToggled { on } => {
                         println!("Touchpad enabled: {on}");
                     }
+                    Event::RoadbedPointerPress { x, y, button } => {
+                        println!("Roadbed pointer press: ({x}, {y}) button {button}");
+                    }
                 }
             }
         }

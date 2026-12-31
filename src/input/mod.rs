@@ -3593,6 +3593,9 @@ impl State {
                     }
                 }
             }
+            if !self.niri.is_locked() && !self.niri.roadbed.trust.is_active() {
+                self.ipc_roadbed_pointer_press(loc.x, loc.y, button_code);
+            }
 
             let mut is_mru_open = false;
             if let Some(mru_output) = self.niri.window_mru_ui.output() {

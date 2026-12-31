@@ -35,7 +35,7 @@ use crate::handlers::image_copy_capture::{source_mapped_id, source_output};
 use crate::input::pick_window_grab::PickWindowGrab;
 use crate::layout::workspace::WorkspaceId;
 use crate::niri::State;
-use crate::utils::{version, with_toplevel_role};
+use crate::utils::{get_credentials_for_surface, version, with_toplevel_role};
 use crate::window::Mapped;
 
 // If an event stream client fails to read events fast enough that we accumulate more than this
@@ -463,6 +463,14 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
         Request::RoadbedInfo => {
             let (tx, rx) = async_channel::bounded(1);
             ctx.event_loop.insert_idle(move |state| {
+                let locked = state.niri.is_locked();
+                let trust_active = state.niri.roadbed.trust.is_active();
+                let (cursor_x, cursor_y) = if locked || trust_active {
+                    (0.0, 0.0)
+                } else {
+                    let loc = state.niri.seat.get_pointer().unwrap().current_location();
+                    (loc.x, loc.y)
+                };
                 let info = niri_ipc::roadbed::RoadbedInfo {
                     version: version(),
                     base_niri: String::from("26.12"),
@@ -479,8 +487,12 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
                         .drawers
                         .active_drawer()
                         .map(str::to_owned),
-                    trust_active: state.niri.roadbed.trust.is_active(),
+                    trust_active,
                     blocked_focus_steals: state.niri.roadbed.siding.blocked_steals(),
+                    locked,
+                    honors_activation: true,
+                    cursor_x,
+                    cursor_y,
                 };
                 let _ = tx.send_blocking(info);
             });
@@ -601,6 +613,47 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
                 .await
                 .map_err(|_| String::from("error reading window rects"))?;
             Response::RoadbedWindowRects(rects)
+        }
+        Request::RoadbedLayers => {
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                let mut layers = Vec::new();
+                for output in state.niri.global_space.outputs() {
+                    let Some(output_geo) = state.niri.global_space.output_geometry(output) else {
+                        continue;
+                    };
+                    let name = output.name();
+                    let layer_map = layer_map_for_output(output);
+                    for surface in layer_map.layers() {
+                        let Some(layer_geo) = layer_map.layer_geometry(surface) else {
+                            continue;
+                        };
+                        let layer = match surface.layer() {
+                            Layer::Background => String::from("background"),
+                            Layer::Bottom => String::from("bottom"),
+                            Layer::Top => String::from("top"),
+                            Layer::Overlay => String::from("overlay"),
+                        };
+                        let pid = get_credentials_for_surface(surface.wl_surface()).map(|c| c.pid);
+                        layers.push(niri_ipc::roadbed::RoadbedLayerSurface {
+                            namespace: surface.namespace().to_owned(),
+                            output: name.clone(),
+                            layer,
+                            x: f64::from(output_geo.loc.x) + f64::from(layer_geo.loc.x),
+                            y: f64::from(output_geo.loc.y) + f64::from(layer_geo.loc.y),
+                            width: f64::from(layer_geo.size.w),
+                            height: f64::from(layer_geo.size.h),
+                            pid,
+                        });
+                    }
+                }
+                let _ = tx.send_blocking(layers);
+            });
+            let layers = rx
+                .recv()
+                .await
+                .map_err(|_| String::from("error reading Roadbed layers"))?;
+            Response::RoadbedLayers(layers)
         }
         Request::RoadbedTrustStatus => {
             let (tx, rx) = async_channel::bounded(1);
@@ -1395,5 +1448,20 @@ impl State {
         let event = Event::ScreenshotCaptured { path };
         state.apply(event.clone());
         server.send_event(event);
+    }
+
+    pub fn ipc_roadbed_pointer_press(&self, x: f64, y: f64, button: u32) {
+        if self.niri.is_locked() || self.niri.roadbed.trust.is_active() {
+            return;
+        }
+        let Some(server) = &self.niri.ipc_server else {
+            return;
+        };
+        server.send_event(Event::RoadbedPointerPress { x, y, button });
+    }
+
+    #[cfg(test)]
+    pub fn connect_test_ipc_client(&mut self, stream: UnixStream) {
+        on_new_ipc_client(self, stream);
     }
 }

@@ -22,6 +22,14 @@ pub struct RoadbedInfo {
     pub trust_active: bool,
     /// Count of blocked Siding focus steals since boot.
     pub blocked_focus_steals: u64,
+    /// Whether the Wayland session is currently locked.
+    pub locked: bool,
+    /// Whether the compositor honors xdg-activation focus requests.
+    pub honors_activation: bool,
+    /// Current global logical pointer X coordinate, or `0.0` while locked or in Trusted Attention.
+    pub cursor_x: f64,
+    /// Current global logical pointer Y coordinate, or `0.0` while locked or in Trusted Attention.
+    pub cursor_y: f64,
 }
 
 /// Minted single-use Siding spawn token returned by `Request::RoadbedSidingSpawn`.
@@ -221,4 +229,26 @@ pub struct RoadbedFxStatus {
     pub no_anim_namespaces: Vec<String>,
     /// Number of layer exit snapshots currently animating out.
     pub active_exit_snapshots: usize,
+}
+
+/// Mapped layer-shell surface with global logical geometry and client process id.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct RoadbedLayerSurface {
+    /// Layer-shell namespace provided by the client.
+    pub namespace: String,
+    /// Name of the output containing this layer surface.
+    pub output: String,
+    /// Layer name (`background`, `bottom`, `top`, or `overlay`).
+    pub layer: String,
+    /// Global logical X coordinate.
+    pub x: f64,
+    /// Global logical Y coordinate.
+    pub y: f64,
+    /// Surface width in logical pixels.
+    pub width: f64,
+    /// Surface height in logical pixels.
+    pub height: f64,
+    /// Client process id, if available.
+    pub pid: Option<i32>,
 }
