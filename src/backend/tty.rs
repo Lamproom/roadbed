@@ -33,14 +33,18 @@ use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface}
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
 use smithay::backend::renderer::multigpu::{GpuManager, MultiFrame, MultiRenderer};
+use smithay::backend::renderer::sync::SyncPoint;
 use smithay::backend::renderer::{DebugFlags, ImportDma, ImportEgl, RendererSuper};
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{self, UdevBackend, UdevEvent};
 use smithay::desktop::utils::OutputPresentationFeedback;
 use smithay::output::{Mode, Output, OutputModeSource, PhysicalProperties};
+use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-use smithay::reexports::calloop::{Dispatcher, LoopHandle, RegistrationToken};
+use smithay::reexports::calloop::{
+    Dispatcher, Interest, LoopHandle, Mode as CalloopMode, PostAction, RegistrationToken,
+};
 use smithay::reexports::drm::control::atomic::AtomicModeReq;
 use smithay::reexports::drm::control::dumbbuffer::DumbBuffer;
 use smithay::reexports::drm::control::{
@@ -874,6 +878,9 @@ impl Tty {
                 );
             assert!(self.dmabuf_global.replace(dmabuf_global).is_none());
 
+            // Expose linux-drm-syncobj-v1 alongside dmabuf using the primary DRM device.
+            niri.update_drm_syncobj_state(drm.device_fd().clone());
+
             // Update the dmabuf feedbacks for all surfaces.
             for (node, device) in self.devices.iter_mut() {
                 for surface in device.surfaces.values_mut() {
@@ -1176,6 +1183,18 @@ impl Tty {
                 .devices
                 .values()
                 .any(|device| device.render_node == Some(render_node));
+
+            if render_node == self.primary_render_node {
+                if was_last {
+                    niri.disable_drm_syncobj_state();
+                } else if let Some(other) = self
+                    .devices
+                    .values()
+                    .find(|device| device.render_node == Some(render_node))
+                {
+                    niri.update_drm_syncobj_state(other.drm.device_fd().clone());
+                }
+            }
 
             if was_last && render_node == self.primary_render_node {
                 debug!("destroying the primary renderer");
@@ -1954,10 +1973,17 @@ impl Tty {
                         .debug
                         .wait_for_frame_completion_before_queueing;
                 if needs_sync {
-                    if let PrimaryPlaneElement::Swapchain(element) = res.primary_element {
+                    if let PrimaryPlaneElement::Swapchain(ref element) = res.primary_element {
                         let _span = tracy_client::span!("wait for completion");
                         if let Err(err) = element.sync.wait() {
                             warn!("error waiting for frame completion: {err:?}");
+                        }
+                    }
+                } else if !res.is_empty {
+                    if let PrimaryPlaneElement::Swapchain(ref element) = res.primary_element {
+                        let buffers = niri.rendered_composited_buffers(output, &res.states);
+                        if !buffers.is_empty() {
+                            release_after_sync(buffers, &element.sync, &niri.event_loop);
                         }
                     }
                 }
@@ -3759,16 +3785,50 @@ unsafe fn init_libinput_plugin_system(libinput: &Libinput) {
     let _ = libinput;
 }
 
+fn release_after_sync<T, R>(items: R, sync_point: &SyncPoint, event_loop: &LoopHandle<'static, T>)
+where
+    R: 'static,
+{
+    if sync_point.is_reached() {
+        return;
+    }
+
+    if let Some(sync_fd) = sync_point.export() {
+        let mut pending = Some(items);
+        let source = Generic::new(sync_fd, Interest::READ, CalloopMode::OneShot);
+        if let Err(err) = event_loop.insert_source(source, move |_, _, _| {
+            drop(pending.take());
+            Ok(PostAction::Remove)
+        }) {
+            warn!("error waiting for render sync point: {err}");
+            if let Err(wait_err) = sync_point.wait() {
+                warn!("error waiting synchronously for render sync point: {wait_err:?}");
+            }
+        }
+    } else if let Err(err) = sync_point.wait() {
+        warn!("error waiting synchronously for render sync point: {err:?}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::os::fd::OwnedFd;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     use insta::assert_debug_snapshot;
     use niri_config::output::Modeline;
     use niri_ipc::{HSyncPolarity, VSyncPolarity};
+    use smithay::backend::renderer::sync::{Fence, Interrupted, SyncPoint};
+    use smithay::reexports::calloop::EventLoop;
+    use smithay::reexports::rustix::event::{eventfd, EventfdFlags};
+    use smithay::reexports::rustix::io::write;
 
     use crate::backend::tty::{
-        calculate_drm_mode_from_modeline, calculate_mode_cvt, pick_primary_gpu, GpuCandidate,
+        calculate_drm_mode_from_modeline, calculate_mode_cvt, pick_primary_gpu, release_after_sync,
+        GpuCandidate,
     };
 
     #[test]
@@ -4058,6 +4118,82 @@ mod tests {
         assert_eq!(
             pick_primary_gpu(&candidates, &sys_drm.0),
             Some((PathBuf::from("/dev/dri/card1"), 0, false))
+        );
+    }
+
+    #[derive(Debug)]
+    struct EventfdFence {
+        fd: OwnedFd,
+        signaled: Arc<AtomicBool>,
+    }
+
+    impl Fence for EventfdFence {
+        fn is_signaled(&self) -> bool {
+            self.signaled.load(Ordering::SeqCst)
+        }
+
+        fn wait(&self) -> Result<(), Interrupted> {
+            Ok(())
+        }
+
+        fn is_exportable(&self) -> bool {
+            true
+        }
+
+        fn export(&self) -> Option<OwnedFd> {
+            self.fd.try_clone().ok()
+        }
+    }
+
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn release_after_sync_retains_until_fence_signals() {
+        let mut event_loop: EventLoop<'static, ()> = EventLoop::try_new().unwrap();
+        let fd = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).unwrap();
+        let writer = fd.try_clone().unwrap();
+        let signaled = Arc::new(AtomicBool::new(false));
+        let sync_point = SyncPoint::from(EventfdFence {
+            fd,
+            signaled: signaled.clone(),
+        });
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        release_after_sync(DropFlag(dropped.clone()), &sync_point, &event_loop.handle());
+
+        event_loop.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "buffer must stay retained while sync fence is unsignaled"
+        );
+
+        signaled.store(true, Ordering::SeqCst);
+        write(&writer, &1u64.to_ne_bytes()).unwrap();
+        event_loop.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "buffer must drop once sync fence signals"
+        );
+    }
+
+    #[test]
+    fn release_after_sync_drops_immediately_when_signaled() {
+        let event_loop: EventLoop<'static, ()> = EventLoop::try_new().unwrap();
+        let dropped = Arc::new(AtomicBool::new(false));
+        release_after_sync(
+            DropFlag(dropped.clone()),
+            &SyncPoint::signaled(),
+            &event_loop.handle(),
+        );
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "buffer must drop immediately when sync fence is already signaled"
         );
     }
 }

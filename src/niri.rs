@@ -22,6 +22,7 @@ use niri_config::{
     WorkspaceReference, Xkb,
 };
 use smithay::backend::allocator::Fourcc;
+use smithay::backend::drm::DrmDeviceFd;
 use smithay::backend::input::{InputTime, Keycode};
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
@@ -32,9 +33,10 @@ use smithay::backend::renderer::element::utils::{
 };
 use smithay::backend::renderer::element::{
     default_primary_scanout_output_compare, Element, Id, Kind, PrimaryScanoutOutput, RenderElement,
-    RenderElementStates,
+    RenderElementPresentationState, RenderElementStates,
 };
 use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::utils::{Buffer as WaylandBuffer, RendererSurfaceStateUserData};
 use smithay::backend::renderer::Color32F;
 use smithay::desktop::utils::{
     bbox_from_surface_tree, output_update, send_dmabuf_feedback_surface_tree,
@@ -82,6 +84,7 @@ use smithay::wayland::compositor::{
 };
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::DmabufState;
+use smithay::wayland::drm_syncobj::{supports_syncobj_eventfd, DrmSyncobjState};
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::idle_inhibit::IdleInhibitManagerState;
 use smithay::wayland::idle_notify::IdleNotifierState;
@@ -337,6 +340,7 @@ pub struct Niri {
     pub shm_state: ShmState,
     pub output_manager_state: OutputManagerState,
     pub dmabuf_state: DmabufState,
+    pub drm_syncobj_state: Option<DrmSyncobjState>,
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub seat_state: SeatState<State>,
     pub tablet_state: TabletManagerState,
@@ -3390,6 +3394,7 @@ impl Niri {
             shm_state,
             output_manager_state,
             dmabuf_state,
+            drm_syncobj_state: None,
             fractional_scale_manager_state,
             seat_state,
             tablet_state,
@@ -6743,6 +6748,167 @@ impl Niri {
                 });
             }
         }
+    }
+
+    pub fn update_drm_syncobj_state(&mut self, import_device: DrmDeviceFd) {
+        if !supports_syncobj_eventfd(&import_device) {
+            debug!("not exposing DRM syncobj: DRM device lacks syncobj eventfd support");
+            self.disable_drm_syncobj_state();
+            return;
+        }
+
+        if let Some(state) = &mut self.drm_syncobj_state {
+            state.update_device(import_device);
+            debug!("updated DRM syncobj import device");
+        } else {
+            self.drm_syncobj_state = Some(DrmSyncobjState::new::<State>(
+                &self.display_handle,
+                import_device,
+            ));
+            info!("exposing DRM syncobj protocol");
+        }
+    }
+
+    pub fn disable_drm_syncobj_state(&mut self) {
+        let Some(state) = self.drm_syncobj_state.take() else {
+            return;
+        };
+
+        // Keep the disabled global around briefly so clients can observe its removal.
+        let global = state.into_global();
+        self.display_handle.disable_global::<State>(global.clone());
+        self.event_loop
+            .insert_source(
+                Timer::from_duration(Duration::from_secs(10)),
+                move |_, _, state| {
+                    state
+                        .niri
+                        .display_handle
+                        .remove_global::<State>(global.clone());
+                    TimeoutAction::Drop
+                },
+            )
+            .unwrap();
+        debug!("disabled DRM syncobj protocol");
+    }
+
+    pub fn rendered_composited_buffers(
+        &self,
+        output: &Output,
+        render_element_states: &RenderElementStates,
+    ) -> Vec<WaylandBuffer> {
+        let mut buffers = Vec::new();
+        let mut push_if_rendered = |id: Id, states: &SurfaceData| {
+            let rendered = render_element_states
+                .element_render_state(id)
+                .is_some_and(|state| {
+                    matches!(
+                        state.presentation_state,
+                        RenderElementPresentationState::Rendering { .. }
+                    )
+                });
+            if !rendered {
+                return;
+            }
+            if let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() {
+                if let Some(buffer) = data.lock().unwrap().buffer().cloned() {
+                    buffers.push(buffer);
+                }
+            }
+        };
+
+        if let CursorImageStatus::Surface(surface) = &self.cursor_manager.cursor_image() {
+            with_surfaces_surface_tree(surface, |surface, states| {
+                push_if_rendered(Id::from_wayland_resource(surface), states);
+            });
+        }
+
+        if let Some(surface) = self.dnd_icon.as_ref().map(|icon| &icon.surface) {
+            with_surfaces_surface_tree(surface, |surface, states| {
+                push_if_rendered(Id::from_wayland_resource(surface), states);
+            });
+        }
+
+        for mapped in self.layout.windows_for_output(output) {
+            let offscreen_data = mapped.offscreen_data();
+            mapped.window.with_surfaces(|surface, states| {
+                let mut id = Id::from_wayland_resource(surface);
+                if let Some(data) = &*offscreen_data {
+                    if data.states.element_was_presented(id.clone()) {
+                        id = data.id.clone();
+                    }
+                }
+                push_if_rendered(id, states);
+            });
+        }
+
+        let xray = &self.output_state[output].xray;
+        let xray_bg = xray.background[RenderTarget::Output as usize].borrow();
+        let xray_bd = xray.backdrop[RenderTarget::Output as usize].borrow();
+
+        for layer in layer_map_for_output(output).layers() {
+            let surface = layer.wl_surface();
+            let is_background = layer.layer() == Layer::Background;
+
+            with_surfaces_surface_tree(surface, |surface, states| {
+                let mut id = Id::from_wayland_resource(surface);
+                if is_background && !render_element_states.element_was_presented(id.clone()) {
+                    if xray_bg
+                        .render_element_states()
+                        .is_some_and(|s| s.element_was_presented(id.clone()))
+                    {
+                        id = xray_bg.id().clone();
+                    } else if xray_bd
+                        .render_element_states()
+                        .is_some_and(|s| s.element_was_presented(id.clone()))
+                    {
+                        id = xray_bd.id().clone();
+                    }
+                }
+                push_if_rendered(id, states);
+            });
+
+            for (popup, _) in PopupManager::popups_for_surface(surface) {
+                let surface = popup.wl_surface();
+                with_surfaces_surface_tree(surface, |surface, states| {
+                    push_if_rendered(Id::from_wayland_resource(surface), states);
+                });
+            }
+        }
+
+        if let Some(surface) = &self.output_state[output].lock_surface {
+            let surface = surface.wl_surface();
+            with_surfaces_surface_tree(surface, |surface, states| {
+                push_if_rendered(Id::from_wayland_resource(surface), states);
+            });
+
+            for (popup, _) in PopupManager::popups_for_surface(surface) {
+                let surface = popup.wl_surface();
+                with_surfaces_surface_tree(surface, |surface, states| {
+                    push_if_rendered(Id::from_wayland_resource(surface), states);
+                });
+            }
+        }
+
+        if self.roadbed_trust_output() == Some(output) {
+            if let Some(surface) = self.roadbed_trust_surface() {
+                with_surfaces_surface_tree(&surface, |surface, states| {
+                    push_if_rendered(Id::from_wayland_resource(surface), states);
+                });
+
+                for (popup, _) in PopupManager::popups_for_surface(&surface) {
+                    if matches!(popup, PopupKind::InputMethod(_)) {
+                        continue;
+                    }
+                    let surface = popup.wl_surface();
+                    with_surfaces_surface_tree(surface, |surface, states| {
+                        push_if_rendered(Id::from_wayland_resource(surface), states);
+                    });
+                }
+            }
+        }
+
+        buffers
     }
 
     pub fn send_dmabuf_feedbacks(

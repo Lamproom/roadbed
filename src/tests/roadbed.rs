@@ -2794,3 +2794,20 @@ fn ime_release_clears_bind_repeat_and_preserves_other_key_repeat() {
         "releasing the matching repeating key via IME must stop key_repeat (N8-3)"
     );
 }
+
+#[test]
+fn drm_syncobj_uninitialized_disable_and_empty_buffer_retention() {
+    let mut f = Fixture::new();
+    f.add_output(1, (1920, 1080));
+    let output = f.niri_output(1);
+
+    assert!(f.niri().drm_syncobj_state.is_none());
+    f.niri().disable_drm_syncobj_state();
+    assert!(f.niri().drm_syncobj_state.is_none());
+
+    let empty_states = smithay::backend::renderer::element::RenderElementStates::default();
+    assert!(f
+        .niri()
+        .rendered_composited_buffers(&output, &empty_states)
+        .is_empty());
+}
