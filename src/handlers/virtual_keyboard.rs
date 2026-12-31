@@ -249,6 +249,9 @@ impl State {
                 self.niri.roadbed.ime_forwarded_keys.insert(code, source);
             }
             smithay::backend::input::KeyState::Released => {
+                if let Some(token) = self.niri.bind_repeat_timer.take() {
+                    self.niri.event_loop.remove(token);
+                }
                 if self.niri.roadbed.ime_forwarded_keys.get(&code) == Some(&source) {
                     self.niri.roadbed.ime_forwarded_keys.remove(&code);
                 }
@@ -258,7 +261,13 @@ impl State {
                     code,
                     smithay::backend::input::KeyState::Released,
                     |this, _, _| {
-                        this.niri.key_repeat.stop();
+                        this.niri.key_repeat.key_event(
+                            &keyboard,
+                            code,
+                            smithay::backend::input::KeyState::Released,
+                            event.time(),
+                            |_, _, _| {},
+                        );
                         this.niri.suppressed_keys.remove(&code);
                         this.niri.pending_release_binds.remove(&code);
                     },
