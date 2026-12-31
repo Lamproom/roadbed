@@ -36,6 +36,8 @@ pub struct Options {
     pub xray: bool,
     pub noise: Option<f64>,
     pub saturation: Option<f64>,
+    pub passes: Option<u8>,
+    pub offset: Option<f64>,
 }
 
 impl Options {
@@ -126,6 +128,8 @@ impl BackgroundEffect {
             xray: effect.xray == Some(true),
             noise: effect.noise,
             saturation: effect.saturation,
+            passes: effect.passes,
+            offset: effect.offset,
         };
 
         // If we have some background effect but xray wasn't explicitly set, default it to true
@@ -170,7 +174,10 @@ impl BackgroundEffect {
         // Use noise/saturation from options, falling back to blur defaults if blurred, and
         // to no effect if not blurred.
         let blur = self.options.blur && !self.blur_config.off;
-        let blur_options = blur.then_some(BlurOptions::from(self.blur_config));
+        let blur_options = blur.then(|| BlurOptions {
+            passes: self.options.passes.unwrap_or(self.blur_config.passes),
+            offset: self.options.offset.unwrap_or(self.blur_config.offset),
+        });
         let noise = if blur { self.blur_config.noise } else { 0. };
         let noise = self.options.noise.unwrap_or(noise) as f32;
         let saturation = if blur {

@@ -2423,6 +2423,8 @@ mod tests {
                         blur: None,
                         noise: None,
                         saturation: None,
+                        passes: None,
+                        offset: None,
                     },
                     popups: PopupsRule {
                         opacity: None,
@@ -2432,6 +2434,8 @@ mod tests {
                             blur: None,
                             noise: None,
                             saturation: None,
+                            passes: None,
+                            offset: None,
                         },
                     },
                 },
@@ -2478,6 +2482,8 @@ mod tests {
                         blur: None,
                         noise: None,
                         saturation: None,
+                        passes: None,
+                        offset: None,
                     },
                     popups: PopupsRule {
                         opacity: None,
@@ -2487,6 +2493,8 @@ mod tests {
                             blur: None,
                             noise: None,
                             saturation: None,
+                            passes: None,
+                            offset: None,
                         },
                     },
                 },
@@ -3167,5 +3175,39 @@ mod tests {
         +                0.66667,
         "#,
         );
+    }
+
+    #[test]
+    fn layer_rule_background_effect_merges_passes_and_offset() {
+        let cfg = Config::parse_mem(
+            r#"
+            layer-rule {
+                match namespace="^lamproom$"
+                background-effect {
+                    blur true
+                    xray false
+                }
+            }
+            layer-rule {
+                match namespace="^lamproom$"
+                background-effect {
+                    blur true
+                    xray false
+                    passes 3
+                    offset 4.5
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.layer_rules.len(), 2);
+        let mut resolved = BackgroundEffect::default();
+        for rule in &cfg.layer_rules {
+            resolved.merge_with(&rule.background_effect);
+        }
+        assert_eq!(resolved.blur, Some(true));
+        assert_eq!(resolved.xray, Some(false));
+        assert_eq!(resolved.passes, Some(3));
+        assert_eq!(resolved.offset, Some(4.5));
     }
 }
