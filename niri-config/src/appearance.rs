@@ -1084,6 +1084,12 @@ pub struct BackgroundEffectRule {
     pub passes: Option<u8>,
     #[knuffel(child, unwrap(argument))]
     pub offset: Option<FloatOrInt<0, 100>>,
+    #[knuffel(child)]
+    pub tint: Option<Color>,
+    #[knuffel(child, unwrap(argument))]
+    pub fade_in_ms: Option<u32>,
+    #[knuffel(child, unwrap(argument))]
+    pub fade_out_ms: Option<u32>,
 }
 
 /// Resolved background effect rule.
@@ -1108,11 +1114,22 @@ pub struct BackgroundEffect {
     pub saturation: Option<f64>,
     pub passes: Option<u8>,
     pub offset: Option<f64>,
+    pub tint: Option<Color>,
+    pub fade_in_ms: Option<u32>,
+    pub fade_out_ms: Option<u32>,
 }
 
 impl MergeWith<BackgroundEffectRule> for BackgroundEffect {
     fn merge_with(&mut self, part: &BackgroundEffectRule) {
-        merge_clone_opt!((self, part), xray, blur, passes);
+        merge_clone_opt!(
+            (self, part),
+            xray,
+            blur,
+            passes,
+            tint,
+            fade_in_ms,
+            fade_out_ms
+        );
 
         if let Some(x) = part.noise {
             self.noise = Some(x.0);

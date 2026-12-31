@@ -173,6 +173,7 @@ use crate::render_helpers::blur::BlurOptions;
 use crate::render_helpers::debug::push_opaque_regions;
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::renderer::NiriRenderer;
+use crate::render_helpers::scrim::{self, OutputScrim, ScrimSpec};
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::surface::push_elements_from_surface_tree;
 use crate::render_helpers::texture::TextureBuffer;
@@ -573,6 +574,7 @@ pub struct OutputState {
     pub lock_color_buffer: SolidColorBuffer,
     pub trust_dim_buffer: SolidColorBuffer,
     pub oled_black_buffer: SolidColorBuffer,
+    pub scrim: OutputScrim,
     screen_transition: Option<ScreenTransition>,
     /// Damage tracker used for the debug damage visualization.
     pub debug_damage_tracker: OutputDamageTracker,
@@ -1867,6 +1869,7 @@ impl State {
         let mut preserved_output_config = None;
         let mut window_rules_changed = false;
         let mut layer_rules_changed = false;
+        let mut blur_changed = false;
         let mut shaders_changed = false;
         let mut cursor_inactivity_timeout_changed = false;
         let mut recent_windows_changed = false;
@@ -1979,6 +1982,10 @@ impl State {
             layer_rules_changed = true;
         }
 
+        if config.blur != old_config.blur {
+            blur_changed = true;
+        }
+
         if config.animations.window_resize.custom_shader
             != old_config.animations.window_resize.custom_shader
         {
@@ -2083,6 +2090,8 @@ impl State {
 
         if layer_rules_changed {
             self.niri.recompute_layer_rules();
+        } else if blur_changed && self.niri.sync_all_output_scrims() {
+            self.niri.queue_redraw_all();
         }
 
         if shaders_changed {
@@ -4117,6 +4126,7 @@ impl Niri {
             lock_color_buffer: SolidColorBuffer::new(size, CLEAR_COLOR_LOCKED),
             trust_dim_buffer: SolidColorBuffer::new(size, TRUST_DIM_COLOR),
             oled_black_buffer: SolidColorBuffer::new(size, OLED_BLACK_COLOR),
+            scrim: OutputScrim::new(self.clock.clone()),
             screen_transition: None,
             debug_damage_tracker: OutputDamageTracker::from_output(&output),
         };
@@ -4255,6 +4265,8 @@ impl Niri {
                 }
             }
         }
+
+        self.sync_output_scrim(output);
 
         // If the output size changed with an open screenshot UI, close the screenshot UI.
         if let Some((old_size, old_scale, old_transform)) = self.screenshot_ui.output_size(output) {
@@ -5531,6 +5543,7 @@ impl Niri {
         self.window_mru_ui.advance_animations();
 
         for state in self.output_state.values_mut() {
+            state.scrim.advance_animations();
             if let Some(transition) = &mut state.screen_transition {
                 if transition.is_done() {
                     state.screen_transition = None;
@@ -5551,6 +5564,7 @@ impl Niri {
                 if let Some(transition) = &mut state.screen_transition {
                     transition.update_render_elements(scale, transform);
                 }
+                state.scrim.update_render_elements();
 
                 let layer_map = layer_map_for_output(out);
                 for surface in layer_map.layers() {
@@ -5955,6 +5969,7 @@ impl Niri {
         // The overlay layer elements go next.
         push_popups_from_layer!(Layer::Overlay);
         push_normal_from_layer!(Layer::Overlay);
+        state.scrim.render(ctx.r(), &mut |elem| push(elem.into()));
 
         // When rendering above the top layer, we put the regular monitor elements first.
         // Otherwise, we will render all layer-shell pop-ups and the top layer on top.
@@ -6253,6 +6268,7 @@ impl Niri {
             state.unfinished_animations_remain |= self.screenshot_ui.are_animations_ongoing();
             state.unfinished_animations_remain |= self.window_mru_ui.are_animations_ongoing();
             state.unfinished_animations_remain |= state.screen_transition.is_some();
+            state.unfinished_animations_remain |= state.scrim.are_animations_ongoing();
 
             // Also keep redrawing if the current cursor is animated.
             state.unfinished_animations_remain |= self
@@ -8874,6 +8890,49 @@ impl Niri {
         }
     }
 
+    pub fn sync_output_scrim(&mut self, output: &Output) -> bool {
+        let (active_spec, fallback_fade_out_ms) = {
+            let scale = output.current_scale().fractional_scale();
+            let blur_config = self.config.borrow().blur;
+            let layer_map = layer_map_for_output(output);
+            let mut active_spec = None;
+            let mut fallback_fade_out_ms = None;
+
+            for surface in layer_map.layers_on(Layer::Overlay).rev() {
+                let Some(mapped) = self.mapped_layer_surfaces.get(surface) else {
+                    continue;
+                };
+                if !scrim::uses_scrim_fade(&mapped.rules().background_effect) {
+                    continue;
+                }
+                if mapped.is_closing() {
+                    fallback_fade_out_ms =
+                        fallback_fade_out_ms.or(mapped.rules().background_effect.fade_out_ms);
+                } else if active_spec.is_none() {
+                    if let Some(geo) = layer_map.layer_geometry(surface) {
+                        active_spec = Some(ScrimSpec::from_layer(mapped, geo, scale, blur_config));
+                    }
+                }
+            }
+
+            (active_spec, fallback_fade_out_ms)
+        };
+
+        let Some(state) = self.output_state.get_mut(output) else {
+            return false;
+        };
+        state.scrim.sync(active_spec, fallback_fade_out_ms)
+    }
+
+    pub fn sync_all_output_scrims(&mut self) -> bool {
+        let outputs: Vec<Output> = self.output_state.keys().cloned().collect();
+        let mut changed = false;
+        for output in outputs {
+            changed |= self.sync_output_scrim(&output);
+        }
+        changed
+    }
+
     pub fn recompute_layer_rules(&mut self) {
         let _span = tracy_client::span!("Niri::recompute_layer_rules");
 
@@ -8890,7 +8949,8 @@ impl Niri {
             }
         }
 
-        if changed {
+        let scrim_changed = self.sync_all_output_scrims();
+        if changed || scrim_changed {
             // FIXME: granular.
             self.queue_redraw_all();
         }

@@ -5,7 +5,7 @@ use smithay::backend::renderer::element::Kind;
 use smithay::desktop::{LayerSurface, PopupKind, PopupManager};
 use smithay::utils::{Logical, Point, Rectangle, Scale, Size};
 use smithay::wayland::compositor::{remove_pre_commit_hook, HookId};
-use smithay::wayland::shell::wlr_layer::{ExclusiveZone, Layer};
+use smithay::wayland::shell::wlr_layer::{ExclusiveZone, KeyboardInteractivity, Layer};
 
 use super::ResolvedLayerRules;
 use crate::animation::Clock;
@@ -53,6 +53,12 @@ pub struct MappedLayer {
 
     /// Clock for driving animations.
     clock: Clock,
+
+    /// Whether this layer surface has ever requested keyboard interactivity.
+    was_interactive: bool,
+
+    /// Set once a previously interactive surface drops keyboard interactivity to None.
+    is_closing: bool,
 }
 
 niri_render_elements! {
@@ -79,6 +85,9 @@ impl MappedLayer {
         shadow_config.on = false;
         shadow_config.merge_with(&rules.shadow);
 
+        let was_interactive =
+            surface.cached_state().keyboard_interactivity != KeyboardInteractivity::None;
+
         Self {
             surface,
             pre_commit_hook,
@@ -90,6 +99,8 @@ impl MappedLayer {
             shadow: Shadow::new(shadow_config),
             blur_config: config.blur,
             clock,
+            was_interactive,
+            is_closing: false,
         }
     }
 
@@ -155,6 +166,23 @@ impl MappedLayer {
 
     pub fn take_recompute_rules_on_commit(&mut self) -> bool {
         std::mem::take(&mut self.recompute_rules_on_commit)
+    }
+
+    /// Tracks keyboard interactivity transitions so closing drawers start fading their
+    /// compositor scrim immediately rather than waiting for surface unmap.
+    pub fn update_interactivity(&mut self) -> bool {
+        let prev = self.is_closing;
+        if self.surface.cached_state().keyboard_interactivity != KeyboardInteractivity::None {
+            self.was_interactive = true;
+            self.is_closing = false;
+        } else if self.was_interactive {
+            self.is_closing = true;
+        }
+        self.is_closing != prev
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.is_closing
     }
 
     pub fn place_within_backdrop(&self) -> bool {
@@ -241,22 +269,26 @@ impl MappedLayer {
         let surface_off = Point::new(0., 0.); // No geometry on layer surfaces.
         let surface_anim_scale = Scale::from(1.);
         let radius = self.rules.geometry_corner_radius.unwrap_or_default();
-        background_effect::render_for_tile(
-            ctx.as_gles(),
-            ns,
-            geometry,
-            self.scale,
-            false,
-            surface,
-            surface_off,
-            surface_anim_scale,
-            self.blur_config,
-            radius,
-            self.rules.background_effect,
-            should_block_out,
-            xray_pos,
-            &mut |elem| push(elem.into()),
-        );
+        if !(self.surface.layer() == Layer::Overlay
+            && crate::render_helpers::scrim::uses_scrim_fade(&self.rules.background_effect))
+        {
+            background_effect::render_for_tile(
+                ctx.as_gles(),
+                ns,
+                geometry,
+                self.scale,
+                false,
+                surface,
+                surface_off,
+                surface_anim_scale,
+                self.blur_config,
+                radius,
+                self.rules.background_effect,
+                should_block_out,
+                xray_pos,
+                &mut |elem| push(elem.into()),
+            );
+        }
     }
 
     pub fn render_popups<R: NiriRenderer>(

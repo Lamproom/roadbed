@@ -65,7 +65,7 @@ pub struct RenderParams {
 }
 
 impl RenderParams {
-    fn fit_clip_radius(&mut self) {
+    pub(crate) fn fit_clip_radius(&mut self) {
         if let Some((geo, radius)) = &mut self.clip {
             // HACK: increase radius to avoid slight bleed on rounded corners.
             *radius = radius.expanded_by(1.);
@@ -206,7 +206,7 @@ impl BackgroundEffect {
             // Render non-xray effect.
             let elem = self
                 .nonxray
-                .render(ns, params, blur_options, noise, saturation);
+                .render(ns, params, blur_options, noise, saturation, 1.);
             push(elem.into());
         }
     }

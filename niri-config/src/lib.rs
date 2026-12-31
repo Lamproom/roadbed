@@ -2425,6 +2425,9 @@ mod tests {
                         saturation: None,
                         passes: None,
                         offset: None,
+                        tint: None,
+                        fade_in_ms: None,
+                        fade_out_ms: None,
                     },
                     popups: PopupsRule {
                         opacity: None,
@@ -2436,6 +2439,9 @@ mod tests {
                             saturation: None,
                             passes: None,
                             offset: None,
+                            tint: None,
+                            fade_in_ms: None,
+                            fade_out_ms: None,
                         },
                     },
                 },
@@ -2484,6 +2490,9 @@ mod tests {
                         saturation: None,
                         passes: None,
                         offset: None,
+                        tint: None,
+                        fade_in_ms: None,
+                        fade_out_ms: None,
                     },
                     popups: PopupsRule {
                         opacity: None,
@@ -2495,6 +2504,9 @@ mod tests {
                             saturation: None,
                             passes: None,
                             offset: None,
+                            tint: None,
+                            fade_in_ms: None,
+                            fade_out_ms: None,
                         },
                     },
                 },
@@ -3178,7 +3190,7 @@ mod tests {
     }
 
     #[test]
-    fn layer_rule_background_effect_merges_passes_and_offset() {
+    fn layer_rule_background_effect_merges_passes_offset_and_scrim() {
         let cfg = Config::parse_mem(
             r#"
             layer-rule {
@@ -3195,19 +3207,40 @@ mod tests {
                     xray false
                     passes 3
                     offset 4.5
+                    tint "rgba(10, 12, 16, 0.35)"
+                    fade-in-ms 160
+                    fade-out-ms 150
+                }
+            }
+            layer-rule {
+                match namespace="^lamproom$"
+                background-effect {
+                    tint "rgba(10, 12, 16, 0)"
                 }
             }
             "#,
         )
         .unwrap();
-        assert_eq!(cfg.layer_rules.len(), 2);
+        assert_eq!(cfg.layer_rules.len(), 3);
         let mut resolved = BackgroundEffect::default();
-        for rule in &cfg.layer_rules {
+        for rule in &cfg.layer_rules[..2] {
             resolved.merge_with(&rule.background_effect);
         }
         assert_eq!(resolved.blur, Some(true));
         assert_eq!(resolved.xray, Some(false));
         assert_eq!(resolved.passes, Some(3));
         assert_eq!(resolved.offset, Some(4.5));
+        let tint = resolved.tint.unwrap();
+        assert!((tint.r - 10. / 255.).abs() < 1e-4);
+        assert!((tint.g - 12. / 255.).abs() < 1e-4);
+        assert!((tint.b - 16. / 255.).abs() < 1e-4);
+        assert!((tint.a - 0.35).abs() < 1e-4);
+        assert_eq!(resolved.fade_in_ms, Some(160));
+        assert_eq!(resolved.fade_out_ms, Some(150));
+
+        resolved.merge_with(&cfg.layer_rules[2].background_effect);
+        assert_eq!(resolved.tint.unwrap().a, 0.);
+        assert_eq!(resolved.fade_in_ms, Some(160));
+        assert_eq!(resolved.fade_out_ms, Some(150));
     }
 }
