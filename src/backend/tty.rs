@@ -4,7 +4,7 @@ use std::fmt::Write;
 use std::iter::zip;
 use std::num::NonZeroU64;
 use std::os::fd::{AsFd, OwnedFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -490,24 +490,7 @@ impl Tty {
 
         let (primary_node, primary_render_node) = primary_node_from_config(&config.borrow())
             .ok_or(())
-            .or_else(|()| {
-                let primary_gpu_path = udev::primary_gpu(&seat_name)
-                    .context("error getting the primary GPU")?
-                    .context("couldn't find a GPU")?;
-                let primary_node = DrmNode::from_path(primary_gpu_path)
-                    .context("error opening the primary GPU DRM node")?;
-                let primary_render_node = primary_node
-                    .node_with_type(NodeType::Render)
-                    .and_then(Result::ok)
-                    .unwrap_or_else(|| {
-                        warn!(
-                            "error getting the render node for the primary GPU; proceeding anyway"
-                        );
-                        primary_node
-                    });
-
-                Ok::<_, anyhow::Error>((primary_node, primary_render_node))
-            })?;
+            .or_else(|()| auto_primary_node(&seat_name, &config.borrow()))?;
 
         let mut node_path = String::new();
         if let Some(path) = primary_render_node.dev_path() {
@@ -2960,6 +2943,150 @@ fn primary_node_from_render_node(path: &Path) -> Option<(DrmNode, DrmNode)> {
     None
 }
 
+struct GpuCandidate {
+    path: PathBuf,
+    has_render_node: bool,
+    is_udev_primary: bool,
+}
+
+fn connected_connector_count(sys_drm: &Path, card_name: &str) -> usize {
+    let prefix = format!("{card_name}-");
+    let Ok(entries) = std::fs::read_dir(sys_drm) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(&prefix))
+        })
+        .filter(|entry| {
+            std::fs::read_to_string(entry.path().join("status"))
+                .is_ok_and(|status| status.trim() == "connected")
+        })
+        .count()
+}
+
+fn pick_primary_gpu(candidates: &[GpuCandidate], sys_drm: &Path) -> Option<(PathBuf, usize, bool)> {
+    let scored: Vec<(&GpuCandidate, usize)> = candidates
+        .iter()
+        .map(|candidate| {
+            let count = candidate
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map_or(0, |name| connected_connector_count(sys_drm, name));
+            (candidate, count)
+        })
+        .collect();
+
+    if let Some(&(udev_primary, count)) = scored.iter().find(|(c, _)| c.is_udev_primary) {
+        if udev_primary.has_render_node && count > 0 {
+            return Some((udev_primary.path.clone(), count, false));
+        }
+
+        let best_connected = scored
+            .iter()
+            .filter(|(c, count)| c.has_render_node && *count > 0)
+            .max_by(|(a, a_count), (b, b_count)| {
+                a_count
+                    .cmp(b_count)
+                    .then_with(|| a.is_udev_primary.cmp(&b.is_udev_primary))
+                    .then_with(|| b.path.cmp(&a.path))
+            });
+        if let Some(&(best, best_count)) = best_connected {
+            let overrode = best.path != udev_primary.path;
+            return Some((best.path.clone(), best_count, overrode));
+        }
+
+        return Some((udev_primary.path.clone(), count, false));
+    }
+
+    let best_render =
+        scored
+            .iter()
+            .filter(|(c, _)| c.has_render_node)
+            .max_by(|(a, a_count), (b, b_count)| {
+                a_count.cmp(b_count).then_with(|| b.path.cmp(&a.path))
+            });
+    if let Some(&(best, count)) = best_render {
+        return Some((best.path.clone(), count, false));
+    }
+
+    scored
+        .first()
+        .map(|(candidate, count)| (candidate.path.clone(), *count, false))
+}
+
+fn is_node_ignored(path: &Path, ignored: &HashSet<DrmNode>) -> bool {
+    if ignored.is_empty() {
+        return false;
+    }
+    let Ok(node) = DrmNode::from_path(path) else {
+        return false;
+    };
+    if ignored.contains(&node) {
+        return true;
+    }
+    node.node_with_type(NodeType::Render)
+        .and_then(Result::ok)
+        .is_some_and(|render| ignored.contains(&render))
+}
+
+fn auto_primary_node(seat_name: &str, config: &Config) -> anyhow::Result<(DrmNode, DrmNode)> {
+    let ignored = ignored_nodes_from_config(config);
+    let udev_primary = udev::primary_gpu(seat_name).context("error getting the primary GPU")?;
+    let mut all_gpus = udev::all_gpus(seat_name).unwrap_or_default();
+    if let Some(ref primary) = udev_primary {
+        if !all_gpus.contains(primary) {
+            all_gpus.push(primary.clone());
+        }
+    }
+
+    let candidates: Vec<GpuCandidate> = all_gpus
+        .into_iter()
+        .filter(|path| !is_node_ignored(path, &ignored))
+        .map(|path| {
+            let has_render_node = DrmNode::from_path(&path)
+                .ok()
+                .and_then(|node| node.node_with_type(NodeType::Render))
+                .and_then(Result::ok)
+                .is_some();
+            let is_udev_primary = udev_primary.as_ref() == Some(&path);
+            GpuCandidate {
+                path,
+                has_render_node,
+                is_udev_primary,
+            }
+        })
+        .collect();
+
+    let (primary_gpu_path, connected, overrode) =
+        pick_primary_gpu(&candidates, Path::new("/sys/class/drm"))
+            .context("couldn't find a GPU")?;
+    if overrode {
+        if let Some(ref udev_path) = udev_primary {
+            info!(
+                "boot_vga GPU {udev_path:?} has no connected displays; using {primary_gpu_path:?} ({connected} connected display(s)) as primary GPU"
+            );
+        }
+    }
+
+    let primary_node =
+        DrmNode::from_path(&primary_gpu_path).context("error opening the primary GPU DRM node")?;
+    let primary_render_node = primary_node
+        .node_with_type(NodeType::Render)
+        .and_then(Result::ok)
+        .unwrap_or_else(|| {
+            warn!("error getting the render node for the primary GPU; proceeding anyway");
+            primary_node
+        });
+
+    Ok((primary_node, primary_render_node))
+}
+
 fn primary_node_from_config(config: &Config) -> Option<(DrmNode, DrmNode)> {
     let path = config.debug.render_drm_device.as_ref()?;
     debug!("attempting to use render node from config: {path:?}");
@@ -3634,11 +3761,15 @@ unsafe fn init_libinput_plugin_system(libinput: &Libinput) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use insta::assert_debug_snapshot;
     use niri_config::output::Modeline;
     use niri_ipc::{HSyncPolarity, VSyncPolarity};
 
-    use crate::backend::tty::{calculate_drm_mode_from_modeline, calculate_mode_cvt};
+    use crate::backend::tty::{
+        calculate_drm_mode_from_modeline, calculate_mode_cvt, pick_primary_gpu, GpuCandidate,
+    };
 
     #[test]
     fn test_calculate_drmmode_from_modeline() {
@@ -3786,5 +3917,147 @@ mod tests {
         for (width, height) in [(u16::MAX, u16::MAX), (u16::MAX, 1), (1, u16::MAX)] {
             calculate_mode_cvt(width, height, 60.0);
         }
+    }
+
+    struct TempSysDrm(PathBuf);
+
+    impl TempSysDrm {
+        fn new(name: &str, connectors: &[(&str, &str)]) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "roadbed-tty-test-{}-{name}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            for (connector, status) in connectors {
+                let conn_dir = dir.join(connector);
+                std::fs::create_dir_all(&conn_dir).unwrap();
+                std::fs::write(conn_dir.join("status"), format!("{status}\n")).unwrap();
+            }
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempSysDrm {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn pick_primary_gpu_overrides_headless_boot_vga_with_connected_render_gpu() {
+        let sys_drm = TempSysDrm::new(
+            "override",
+            &[
+                ("card1-DP-4", "disconnected"),
+                ("card1-Writeback-1", "unknown"),
+                ("card0-DP-2", "connected"),
+                ("card0-DP-3", "connected"),
+            ],
+        );
+        let candidates = [
+            GpuCandidate {
+                path: PathBuf::from("/dev/dri/card1"),
+                has_render_node: true,
+                is_udev_primary: true,
+            },
+            GpuCandidate {
+                path: PathBuf::from("/dev/dri/card0"),
+                has_render_node: true,
+                is_udev_primary: false,
+            },
+        ];
+
+        assert_eq!(
+            pick_primary_gpu(&candidates, &sys_drm.0),
+            Some((PathBuf::from("/dev/dri/card0"), 2, true))
+        );
+    }
+
+    #[test]
+    fn pick_primary_gpu_keeps_boot_vga_when_it_has_connected_display() {
+        let sys_drm = TempSysDrm::new(
+            "keep-boot",
+            &[
+                ("card0-eDP-1", "connected"),
+                ("card1-DP-1", "connected"),
+                ("card1-HDMI-A-1", "connected"),
+            ],
+        );
+        let candidates = [
+            GpuCandidate {
+                path: PathBuf::from("/dev/dri/card0"),
+                has_render_node: true,
+                is_udev_primary: true,
+            },
+            GpuCandidate {
+                path: PathBuf::from("/dev/dri/card1"),
+                has_render_node: true,
+                is_udev_primary: false,
+            },
+        ];
+
+        assert_eq!(
+            pick_primary_gpu(&candidates, &sys_drm.0),
+            Some((PathBuf::from("/dev/dri/card0"), 1, false))
+        );
+    }
+
+    #[test]
+    fn pick_primary_gpu_ignores_renderless_display_device() {
+        let sys_drm = TempSysDrm::new(
+            "ignore-renderless",
+            &[
+                ("card0-DP-1", "disconnected"),
+                ("card1-HDMI-A-1", "connected"),
+            ],
+        );
+        let candidates = [
+            GpuCandidate {
+                path: PathBuf::from("/dev/dri/card0"),
+                has_render_node: true,
+                is_udev_primary: true,
+            },
+            GpuCandidate {
+                path: PathBuf::from("/dev/dri/card1"),
+                has_render_node: false,
+                is_udev_primary: false,
+            },
+        ];
+
+        assert_eq!(
+            pick_primary_gpu(&candidates, &sys_drm.0),
+            Some((PathBuf::from("/dev/dri/card0"), 0, false))
+        );
+    }
+
+    #[test]
+    fn pick_primary_gpu_falls_back_to_boot_vga_when_all_headless() {
+        let sys_drm = TempSysDrm::new(
+            "all-headless",
+            &[
+                ("card0-DP-1", "disconnected"),
+                ("card1-DP-2", "disconnected"),
+            ],
+        );
+        let candidates = [
+            GpuCandidate {
+                path: PathBuf::from("/dev/dri/card0"),
+                has_render_node: true,
+                is_udev_primary: false,
+            },
+            GpuCandidate {
+                path: PathBuf::from("/dev/dri/card1"),
+                has_render_node: true,
+                is_udev_primary: true,
+            },
+        ];
+
+        assert_eq!(
+            pick_primary_gpu(&candidates, &sys_drm.0),
+            Some((PathBuf::from("/dev/dri/card1"), 0, false))
+        );
     }
 }
