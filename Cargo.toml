@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 description = "A Lamproom-native Wayland compositor forked from Niri"
 authors = ["Ivan Molodetskikh <yalterz@gmail.com>", "Nathaniel Inman"]
 license = "GPL-3.0-or-later"
@@ -100,15 +100,15 @@ keyframe = { version = "1.1.1", default-features = false }
 libc = "0.2.189"
 libdisplay-info = "0.4.0"
 log = { version = "0.4", features = ["max_level_trace", "release_max_level_debug"] }
-niri-config = { version = "0.2.1", path = "niri-config" }
-niri-ipc = { version = "0.2.1", path = "niri-ipc", features = ["clap"] }
-roadbed-proto = { version = "0.2.1", path = "crates/roadbed-proto", features = ["server"] }
-roadbed-siding = { version = "0.2.1", path = "crates/roadbed-siding" }
-roadbed-trust = { version = "0.2.1", path = "crates/roadbed-trust" }
-roadbed-oled = { version = "0.2.1", path = "crates/roadbed-oled" }
-roadbed-pbp = { version = "0.2.1", path = "crates/roadbed-pbp" }
-roadbed-tracks = { version = "0.2.1", path = "crates/roadbed-tracks" }
-roadbed-fx = { version = "0.2.1", path = "crates/roadbed-fx" }
+niri-config = { version = "0.2.2", path = "niri-config" }
+niri-ipc = { version = "0.2.2", path = "niri-ipc", features = ["clap"] }
+roadbed-proto = { version = "0.2.2", path = "crates/roadbed-proto", features = ["server"] }
+roadbed-siding = { version = "0.2.2", path = "crates/roadbed-siding" }
+roadbed-trust = { version = "0.2.2", path = "crates/roadbed-trust" }
+roadbed-oled = { version = "0.2.2", path = "crates/roadbed-oled" }
+roadbed-pbp = { version = "0.2.2", path = "crates/roadbed-pbp" }
+roadbed-tracks = { version = "0.2.2", path = "crates/roadbed-tracks" }
+roadbed-fx = { version = "0.2.2", path = "crates/roadbed-fx" }
 ordered-float = "5"
 pango = { version = "0.21.5", features = ["v1_44"] }
 pangocairo = "0.21.5"
