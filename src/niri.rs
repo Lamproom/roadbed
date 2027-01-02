@@ -3679,6 +3679,16 @@ impl Niri {
             let default_hz = self.roadbed.siding.default_hz;
             for (wid, app_id, title, pid) in on_siding {
                 if !self.roadbed.siding.is_siding_window(wid) {
+                    let real_pid = if self.roadbed.x11_siding.is_satellite_pid(pid) {
+                        self.roadbed
+                            .x11_siding
+                            .pids_for_class(&app_id)
+                            .into_iter()
+                            .next()
+                            .unwrap_or(pid)
+                    } else {
+                        pid
+                    };
                     let label = app_id.clone();
                     self.roadbed
                         .siding
@@ -3687,7 +3697,7 @@ impl Niri {
                             label,
                             app_id,
                             title,
-                            real_pid: pid,
+                            real_pid,
                             target_hz: default_hz,
                             muted: false,
                             frame_seq: 0,
@@ -3695,6 +3705,73 @@ impl Niri {
                 }
             }
         }
+    }
+
+    /// Moves a recently mapped XWayland window onto Siding when its `WM_CLASS`
+    /// and `_NET_WM_PID` arrive after initial Wayland map.
+    pub fn handle_x11_siding_candidate(
+        &mut self,
+        cand: crate::utils::xwayland::siding_x11::X11SidingCandidate,
+    ) {
+        if !self.roadbed.siding.enabled || !self.roadbed.siding.has_pending_token(&cand.token) {
+            return;
+        }
+        let Some(window_id) = self
+            .roadbed
+            .x11_siding
+            .take_matching_pending_window(&cand.classes)
+        else {
+            return;
+        };
+        let Some(window) = self.find_window_by_id(MappedId::specific(window_id)) else {
+            return;
+        };
+        let ws_name = self.roadbed.siding.workspace_name.clone();
+        let Some((output, index)) =
+            self.find_output_and_workspace_index(WorkspaceReference::Name(ws_name))
+        else {
+            return;
+        };
+        let Some(tok) = self.roadbed.siding.redeem_token(&cand.token) else {
+            return;
+        };
+        let (app_id, title) = window
+            .toplevel()
+            .map(|tl| {
+                crate::utils::with_toplevel_role(tl, |role| {
+                    (
+                        role.app_id.clone().unwrap_or_default(),
+                        role.title.clone().unwrap_or_default(),
+                    )
+                })
+            })
+            .unwrap_or_default();
+        let activate =
+            if self.roadbed.siding.focus_steal_immunity && !self.is_viewing_roadbed_siding() {
+                crate::layout::ActivateWindow::No
+            } else {
+                crate::layout::ActivateWindow::Smart
+            };
+        if let Some(output) = output {
+            self.layout
+                .move_to_output(Some(&window), &output, Some(index), activate);
+        } else {
+            self.layout
+                .move_to_workspace(Some(&window), index, activate);
+        }
+        self.roadbed
+            .siding
+            .register_window(roadbed_siding::SidingWindow {
+                window_id,
+                label: tok.label,
+                app_id,
+                title,
+                real_pid: cand.pid,
+                target_hz: tok.target_hz,
+                muted: tok.muted,
+                frame_seq: 0,
+            });
+        self.queue_redraw_all();
     }
 
     pub fn send_roadbed_siding_frames(&mut self) -> (Duration, bool) {

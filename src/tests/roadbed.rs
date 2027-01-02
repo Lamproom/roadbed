@@ -1595,6 +1595,140 @@ window-rule {
     assert_eq!(godot_out, Some(out1));
 }
 
+struct ChildGuard(std::process::Child);
+
+impl ChildGuard {
+    fn pid(&self) -> i32 {
+        self.0.id() as i32
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn_token_holder(token: &str) -> ChildGuard {
+    let child = std::process::Command::new("/bin/sleep")
+        .arg("10")
+        .env("ROADBED_SIDING_TOKEN", token)
+        .spawn()
+        .expect("failed to spawn token holder");
+    ChildGuard(child)
+}
+
+fn workspace_names_for_app_id(f: &mut Fixture, app_id: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (_, _, ws) in f.niri().layout.workspaces() {
+        for mapped in ws.windows() {
+            let win_app_id =
+                crate::utils::with_toplevel_role(mapped.toplevel(), |r| r.app_id.clone());
+            if win_app_id.as_deref() == Some(app_id) {
+                if let Some(name) = ws.name() {
+                    out.push(name.clone());
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn siding_xwayland_token_routes_before_map_and_reports_real_pid() {
+    let cfg = Config::parse(
+        Path::new("test.kdl"),
+        r#"
+workspace "1"
+workspace "10"
+"#,
+    )
+    .config
+    .unwrap();
+    let mut f = Fixture::with_config(cfg);
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+
+    let _main = map_window(&mut f, id, Some("kitty"));
+    let tok = f
+        .niri()
+        .roadbed
+        .siding
+        .issue_token("saltspire".into(), Some(60), true, Some(30));
+    let child = spawn_token_holder(&tok.value);
+    f.niri()
+        .roadbed
+        .x11_siding
+        .set_satellite_pid(std::process::id() as i32);
+    f.niri().roadbed.x11_siding.upsert(
+        1,
+        vec!["Godot_Engine".into(), "Saltspire".into()],
+        child.pid(),
+    );
+
+    let _salt = map_window(&mut f, id, Some("Saltspire"));
+    assert_eq!(workspace_names_for_app_id(&mut f, "Saltspire"), vec!["10"]);
+    assert!(!f.niri().is_viewing_roadbed_siding());
+    let siding_windows = f.niri().roadbed.siding.windows();
+    assert_eq!(siding_windows.len(), 1);
+    assert_eq!(siding_windows[0].real_pid, child.pid());
+
+    // A second window with the already-redeemed token stays on workspace "1".
+    let _salt2 = map_window(&mut f, id, Some("Saltspire"));
+    assert_eq!(
+        workspace_names_for_app_id(&mut f, "Saltspire"),
+        vec!["1", "10"]
+    );
+    assert_eq!(f.niri().roadbed.siding.windows().len(), 1);
+}
+
+#[test]
+fn siding_xwayland_late_candidate_moves_pending_window_to_siding() {
+    let cfg = Config::parse(
+        Path::new("test.kdl"),
+        r#"
+workspace "1"
+workspace "10"
+"#,
+    )
+    .config
+    .unwrap();
+    let mut f = Fixture::with_config(cfg);
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+
+    let _main = map_window(&mut f, id, Some("kitty"));
+    let tok =
+        f.niri()
+            .roadbed
+            .siding
+            .issue_token("saltspire-late".into(), Some(60), true, Some(30));
+    let child = spawn_token_holder(&tok.value);
+    f.niri()
+        .roadbed
+        .x11_siding
+        .set_satellite_pid(std::process::id() as i32);
+
+    let _salt = map_window(&mut f, id, Some("Saltspire"));
+    assert_eq!(workspace_names_for_app_id(&mut f, "Saltspire"), vec!["1"]);
+    assert!(f.niri().roadbed.siding.windows().is_empty());
+
+    f.niri()
+        .handle_x11_siding_candidate(crate::utils::xwayland::siding_x11::X11SidingCandidate {
+            classes: vec!["Godot_Engine".into(), "Saltspire".into()],
+            pid: child.pid(),
+            token: tok.value.clone(),
+        });
+    assert_eq!(workspace_names_for_app_id(&mut f, "Saltspire"), vec!["10"]);
+    assert!(!f.niri().is_viewing_roadbed_siding());
+    let siding_windows = f.niri().roadbed.siding.windows();
+    assert_eq!(siding_windows.len(), 1);
+    assert_eq!(siding_windows[0].real_pid, child.pid());
+    assert!(!f.niri().roadbed.siding.has_pending_token(&tok.value));
+}
+
 #[test]
 fn drawer_dp2_global_coords_and_window_rects_active_only() {
     let mut f = Fixture::new();

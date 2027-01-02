@@ -3,6 +3,8 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 
 use calloop::channel::Sender;
@@ -12,6 +14,7 @@ use smithay::reexports::rustix::io::{fcntl_setfd, FdFlags};
 
 use crate::niri::State;
 use crate::utils::expand_home;
+use crate::utils::xwayland::siding_x11::{self, X11SidingCandidate, X11SidingHandle};
 use crate::utils::xwayland::X11Connection;
 
 pub struct Satellite {
@@ -23,6 +26,7 @@ pub struct Satellite {
 
 enum ToMain {
     SetupWatch,
+    X11SidingCandidate(X11SidingCandidate),
 }
 
 impl Satellite {
@@ -61,6 +65,9 @@ pub fn setup(state: &mut State) {
         .insert_source(rx, move |event, _, state| match event {
             calloop::channel::Event::Msg(msg) => match msg {
                 ToMain::SetupWatch => setup_watch(state),
+                ToMain::X11SidingCandidate(cand) => {
+                    state.niri.handle_x11_siding_candidate(cand);
+                }
             },
             calloop::channel::Event::Closed => (),
         })
@@ -179,7 +186,8 @@ fn setup_watch(state: &mut State) {
 
                     debug!("connection to X11 abstract socket; spawning xwayland-satellite");
                     let path = state.niri.config.borrow().xwayland_satellite.path.clone();
-                    spawn(path, satellite);
+                    let x11_handle = state.niri.roadbed.x11_siding.handle();
+                    spawn(path, satellite, x11_handle);
                 }
                 Ok(PostAction::Remove)
             })
@@ -202,7 +210,8 @@ fn setup_watch(state: &mut State) {
 
                 debug!("connection to X11 unix socket; spawning xwayland-satellite");
                 let path = state.niri.config.borrow().xwayland_satellite.path.clone();
-                spawn(path, satellite);
+                let x11_handle = state.niri.roadbed.x11_siding.handle();
+                spawn(path, satellite, x11_handle);
             }
             Ok(PostAction::Remove)
         })
@@ -210,7 +219,7 @@ fn setup_watch(state: &mut State) {
     satellite.unix_token = Some(token);
 }
 
-fn spawn(path: String, xwl: &Satellite) {
+fn spawn(path: String, xwl: &Satellite, x11_handle: X11SidingHandle) {
     let _span = tracy_client::span!("satellite::spawn");
 
     let abstract_fd = xwl
@@ -220,6 +229,7 @@ fn spawn(path: String, xwl: &Satellite) {
         .map(|fd| fd.try_clone().unwrap());
     let unix_fd = xwl.x11.unix_fd.try_clone().unwrap();
     let to_main = xwl.to_main.clone();
+    let display_name = xwl.x11.display_name.clone();
 
     // Expand `~` at the start.
     let mut path = PathBuf::from(path);
@@ -247,10 +257,19 @@ fn spawn(path: String, xwl: &Satellite) {
     unsafe { process.pre_exec(crate::utils::signals::unblock_all) };
 
     // Spawning and waiting takes some milliseconds, so do it in a thread.
+    let to_main_obs = to_main.clone();
     let res = thread::Builder::new()
         .name("Xwl-s Spawner".to_owned())
         .spawn(move || {
-            spawn_and_wait(&path, process, abstract_fd, unix_fd);
+            spawn_and_wait(
+                &path,
+                process,
+                abstract_fd,
+                unix_fd,
+                display_name,
+                x11_handle,
+                to_main_obs,
+            );
 
             // Once xwayland-satellite crashes or fails to spawn, re-establish our X11 socket watch
             // to try again next time.
@@ -268,6 +287,9 @@ fn spawn_and_wait(
     mut process: Command,
     abstract_fd: Option<OwnedFd>,
     unix_fd: OwnedFd,
+    display_name: String,
+    x11_handle: X11SidingHandle,
+    to_main_obs: Sender<ToMain>,
 ) {
     let abstract_raw = abstract_fd.as_ref().map(|fd| fd.as_raw_fd());
     let unix_raw = unix_fd.as_raw_fd();
@@ -307,6 +329,19 @@ fn spawn_and_wait(
         }
     };
 
+    if let Ok(sat_pid) = i32::try_from(child.id()) {
+        x11_handle.set_satellite_pid(sat_pid);
+    }
+    let alive = Arc::new(AtomicBool::new(true));
+    siding_x11::spawn_observer(
+        display_name,
+        x11_handle.clone(),
+        alive.clone(),
+        move |cand| {
+            let _ = to_main_obs.send(ToMain::X11SidingCandidate(cand));
+        },
+    );
+
     // The process spawned, we can drop our fds.
     drop(abstract_fd);
     drop(unix_fd);
@@ -314,10 +349,17 @@ fn spawn_and_wait(
     let status = match child.wait() {
         Ok(status) => status,
         Err(err) => {
+            alive.store(false, Ordering::Relaxed);
+            x11_handle.set_satellite_pid(0);
+            x11_handle.clear();
             warn!("error waiting for xwayland-satellite: {err:?}");
             return;
         }
     };
+
+    alive.store(false, Ordering::Relaxed);
+    x11_handle.set_satellite_pid(0);
+    x11_handle.clear();
 
     // This is most likely a crash, hence warn!().
     warn!("xwayland-satellite exited with: {status}");

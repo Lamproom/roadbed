@@ -160,6 +160,22 @@ impl SidingEngine {
         self.redeem_token_at(value, unix_secs_now())
     }
 
+    /// Returns true if at least one unredeemed, unexpired spawn token exists.
+    pub fn has_pending_tokens(&self) -> bool {
+        let now = unix_secs_now();
+        self.tokens
+            .values()
+            .any(|tok| !tok.redeemed && tok.expires_unix_secs > now)
+    }
+
+    /// Returns true if `value` refers to an unredeemed, unexpired spawn token.
+    pub fn has_pending_token(&self, value: &str) -> bool {
+        let now = unix_secs_now();
+        self.tokens
+            .get(value)
+            .is_some_and(|tok| !tok.redeemed && tok.expires_unix_secs > now)
+    }
+
     /// Registers a window on the Siding workspace with a synthetic frame clock.
     pub fn register_window(&mut self, mut win: SidingWindow) {
         win.target_hz = normalize_siding_hz(win.target_hz);
@@ -489,11 +505,25 @@ mod tests {
         let mut engine = SidingEngine::default();
         let tok = engine.issue_token("godot-smoke".into(), Some(60), true, Some(10));
         let now = unix_secs_now();
+        assert!(engine.has_pending_tokens());
+        assert!(engine.has_pending_token(&tok.value));
         assert!(engine.redeem_token_at(&tok.value, now + 11).is_none());
         let first = engine.redeem_token_at(&tok.value, now).unwrap();
         assert_eq!(first.label, "godot-smoke");
         assert!(first.muted);
+        assert!(!engine.has_pending_token(&tok.value));
+        assert!(!engine.has_pending_tokens());
         assert!(engine.redeem_token_at(&tok.value, now).is_none());
+    }
+
+    #[test]
+    fn expired_token_is_not_pending() {
+        let mut engine = SidingEngine::default();
+        let tok = engine.issue_token("expired".into(), Some(60), true, Some(5));
+        engine.tokens.get_mut(&tok.value).unwrap().expires_unix_secs =
+            unix_secs_now().saturating_sub(1);
+        assert!(!engine.has_pending_token(&tok.value));
+        assert!(!engine.has_pending_tokens());
     }
 
     #[test]

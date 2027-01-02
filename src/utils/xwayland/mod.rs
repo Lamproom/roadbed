@@ -10,6 +10,7 @@ use smithay::reexports::rustix::process::getpid;
 use smithay::reexports::rustix::{self};
 
 pub mod satellite;
+pub mod siding_x11;
 
 const TMP_UNIX_DIR: &str = "/tmp";
 const X11_TMP_UNIX_DIR: &str = "/tmp/.X11-unix";

@@ -124,6 +124,8 @@ pub struct RoadbedState {
     pub shell_socket_guard: Option<PrivilegedSocketGuard>,
     /// Offscreen Siding workspace engine, token table, and synthetic frame pacer.
     pub siding: SidingEngine,
+    /// Background XWayland client PID index and late-arrival Siding matcher.
+    pub x11_siding: crate::utils::xwayland::siding_x11::X11SidingTracker,
     /// Single-drawer mutex and non-swallowing click-outside coordinator.
     pub drawers: DrawerCoordinator,
     /// Trusted Attention exclusive grab engine.
@@ -184,6 +186,7 @@ impl RoadbedState {
                 cfg.siding.focus_steal_immunity,
                 cfg.siding.token_ttl_secs,
             ),
+            x11_siding: Default::default(),
             drawers: DrawerCoordinator::default(),
             trust: TrustEngine::new(
                 cfg.trust.enabled,

@@ -2996,6 +2996,7 @@ dependencies = [
  "wayland-protocols-misc",
  "wayland-scanner",
  "wayland-server",
+ "x11rb",
  "xcursor",
  "xshell",
  "zbus",

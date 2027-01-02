@@ -217,13 +217,38 @@ impl CompositorHandler for State {
                     });
                     let pid = mapped.credentials().map(|c| c.pid).unwrap_or(0);
 
-                    // Redeem a single-use Siding spawn token from /proc/<pid>/environ if present.
-                    let siding_token = if self.niri.roadbed.siding.enabled && pid > 0 {
-                        read_siding_token_from_proc(pid)
-                            .and_then(|tok| self.niri.roadbed.siding.redeem_token(&tok))
+                    // Redeem a single-use Siding spawn token from /proc/<pid>/environ if present,
+                    // resolving past xwayland-satellite via the background X11 PID index.
+                    let is_satellite = self.niri.roadbed.x11_siding.is_satellite_pid(pid);
+                    let (mut real_pid, siding_token) = if self.niri.roadbed.siding.enabled
+                        && pid > 0
+                    {
+                        if let Some(tok) =
+                            crate::utils::xwayland::siding_x11::read_siding_token_from_proc(pid)
+                                .and_then(|tok| self.niri.roadbed.siding.redeem_token(&tok))
+                        {
+                            (pid, Some(tok))
+                        } else if is_satellite && !app_id.is_empty() {
+                            let mut matched = (pid, None);
+                            for cand_pid in self.niri.roadbed.x11_siding.pids_for_class(&app_id) {
+                                if let Some(tok) =
+                                    crate::utils::xwayland::siding_x11::read_siding_token_from_proc(
+                                        cand_pid,
+                                    )
+                                    .and_then(|tok| self.niri.roadbed.siding.redeem_token(&tok))
+                                {
+                                    matched = (cand_pid, Some(tok));
+                                    break;
+                                }
+                            }
+                            matched
+                        } else {
+                            (pid, None)
+                        }
                     } else {
-                        None
+                        (pid, None)
                     };
+                    let had_siding_token = siding_token.is_some();
                     let siding_ws_id = if self.niri.roadbed.siding.enabled {
                         let ws_name = self.niri.roadbed.siding.workspace_name.clone();
                         self.niri
@@ -295,6 +320,18 @@ impl CompositorHandler for State {
                             })
                             .is_some_and(|n| n == self.niri.roadbed.siding.workspace_name);
                     if self.niri.roadbed.siding.enabled && landed_on_siding {
+                        if real_pid == pid && is_satellite {
+                            if let Some(resolved) = self
+                                .niri
+                                .roadbed
+                                .x11_siding
+                                .pids_for_class(&app_id)
+                                .into_iter()
+                                .next()
+                            {
+                                real_pid = resolved;
+                            }
+                        }
                         let (label, target_hz, muted) = if let Some(tok) = siding_token {
                             (tok.label, tok.target_hz, tok.muted)
                         } else {
@@ -308,11 +345,21 @@ impl CompositorHandler for State {
                                 label,
                                 app_id,
                                 title,
-                                real_pid: pid,
+                                real_pid,
                                 target_hz,
                                 muted,
                                 frame_seq: 0,
                             });
+                    } else if self.niri.roadbed.siding.enabled
+                        && !had_siding_token
+                        && is_satellite
+                        && !app_id.is_empty()
+                        && self.niri.roadbed.siding.has_pending_tokens()
+                    {
+                        self.niri
+                            .roadbed
+                            .x11_siding
+                            .record_pending_window(mapped_id, app_id.clone());
                     }
 
                     // The window state cannot contain Fullscreen and Maximized at once. Therefore,
@@ -670,17 +717,4 @@ impl State {
             error!("tried to remove dmabuf pre-commit hook but there was none");
         }
     }
-}
-
-fn read_siding_token_from_proc(pid: i32) -> Option<String> {
-    let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-    for entry in raw.split(|&b| b == 0) {
-        if let Some(val) = entry.strip_prefix(b"ROADBED_SIDING_TOKEN=") {
-            let s = std::str::from_utf8(val).ok()?.trim();
-            if !s.is_empty() {
-                return Some(s.to_owned());
-            }
-        }
-    }
-    None
 }

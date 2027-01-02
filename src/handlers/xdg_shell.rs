@@ -927,6 +927,7 @@ impl XdgShellHandler for State {
         let was_active = active_window == Some(&window);
 
         self.niri.window_mru_ui.remove_window(id);
+        self.niri.roadbed.x11_siding.remove_pending_window(id.get());
         self.niri.roadbed.siding.remove_window(id.get());
         self.niri.roadbed.siding_handles.remove(&id.get());
         self.niri.layout.remove_window(&window, transaction.clone());

@@ -126,6 +126,7 @@ tracy-client.workspace = true
 wayland-backend = "0.3"
 wayland-scanner = "0.31.11"
 wayland-server = "0.31.14"
+x11rb = "0.14.0"
 xcursor = "0.3.11"
 zbus = { version = "5", optional = true }
 
